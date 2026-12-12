@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pyrite.local/schemas/artifact_schema.json",
+  "title": "Pyrite External / Legacy Backtest Artifact",
+  "description": "Standardized read-only schema for importing external or legacy Python strategy research outputs into Pyrite without invoking Python.",
+  "type": "object",
+  "required": ["run_id", "title", "vault_id", "symbol", "equity_curve"],
+  "properties": {
+    "run_id": {
+      "type": "string",
+      "description": "Unique identifier for the imported experiment run."
+    },
+    "title": {
+      "type": "string",
+      "description": "Human-readable title displayed in Pyrite's scorecard and chart header."
+    },
+    "vault_id": {
+      "type": "string",
+      "description": "Target build-A-bot vault dataset_id (used to enforce IS ceiling truncation)."
+    },
+    "symbol": {
+      "type": "string",
+      "description": "Primary focus symbol for overlaying trade markers."
+    },
+    "is_cutoff": {
+      "type": "string",
+      "description": "Optional ISO date string (YYYY-MM-DD) marking the In-Sample ceiling."
+    },
+    "periods_per_year": {
+      "type": "number",
+      "default": 252.0
+    },
+    "dsr_n_trials": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 6
+    },
+    "pbo": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "min_2x_friction_sharpe_ann": {
+      "type": "number"
+    },
+    "median_perturbation_sharpe_ann": {
+      "type": "number"
+    },
+    "equity_curve": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["equity"],
+        "properties": {
+          "time": { "type": "integer", "description": "UTC Unix timestamp in seconds" },
+          "date": { "type": "string", "description": "ISO date YYYY-MM-DD (used if time is omitted)" },
+          "equity": { "type": "number", "description": "Cumulative equity index starting near 1.0" }
+        }
+      }
+    },
+    "trades": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["side"],
+        "properties": {
+          "time": { "type": "integer" },
+          "date": { "type": "string" },
+          "side": { "type": "string", "enum": ["BUY", "SELL", "LONG", "SHORT", "TRIM", "EXIT"] },
+          "weight": { "type": "number" },
+          "label": { "type": "string" }
+        }
+      }
+    }
+  }
+}

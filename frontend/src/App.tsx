@@ -1,0 +1,685 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Shield, Layers, FlaskConical, Flame } from "lucide-react";
+import { api, replayWsUrl } from "./api";
+import { ChartCanvas } from "./components/ChartCanvas";
+import { DrawingToolbar } from "./components/DrawingToolbar";
+import { FalsificationPanel } from "./components/FalsificationPanel";
+import { IndicatorDrawer } from "./components/IndicatorDrawer";
+import { ReplayControls } from "./components/ReplayControls";
+import type {
+  ActiveIndicatorConfig,
+  ArtifactCatalogEntry,
+  DrawingRecord,
+  DrawingToolType,
+  FalsificationResultView,
+  HealthResponse,
+  IndicatorCatalogEntry,
+  IndicatorOutput,
+  OhlcvBar,
+  ReplayServerMsg,
+  StrategyRunSummary,
+  StrategySpecMeta,
+  Timeframe,
+  VaultMetadata,
+} from "./types";
+
+const ALL_TIMEFRAMES: Timeframe[] = ["5m", "15m", "1h", "4h", "1d", "1w", "1mo"];
+
+export const App: React.FC = () => {
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [vaults, setVaults] = useState<VaultMetadata[]>([]);
+  const [indicatorCatalog, setIndicatorCatalog] = useState<IndicatorCatalogEntry[]>([]);
+  const [strategies, setStrategies] = useState<StrategySpecMeta[]>([]);
+  const [artifacts, setArtifacts] = useState<ArtifactCatalogEntry[]>([]);
+  const [recentRuns, setRecentRuns] = useState<StrategyRunSummary[]>([]);
+
+  const [vaultId, setVaultId] = useState<string>("");
+  const [symbol, setSymbol] = useState<string>("");
+  const [symbolFilter, setSymbolFilter] = useState<string>("");
+  const [timeframe, setTimeframe] = useState<Timeframe>("1d");
+
+  const [bars, setBars] = useState<OhlcvBar[]>([]);
+  const [isCutoff, setIsCutoff] = useState<string>("");
+  const [activeIndicators, setActiveIndicators] = useState<ActiveIndicatorConfig[]>([]);
+  const [indicatorOutputs, setIndicatorOutputs] = useState<IndicatorOutput[]>([]);
+
+  const [drawings, setDrawings] = useState<DrawingRecord[]>([]);
+  const [activeTool, setActiveTool] = useState<DrawingToolType>("cursor");
+  const [drawColor, setDrawColor] = useState<string>("#f59e0b");
+  const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
+
+  const [drawerTab, setDrawerTab] = useState<"falsification" | "indicators">("falsification");
+  const [falsification, setFalsification] = useState<FalsificationResultView | null>(null);
+  const [falsLoading, setFalsLoading] = useState(false);
+  const [falsError, setFalsError] = useState<string | null>(null);
+  const [globalError, setGlobalError] = useState<string | null>(null);
+
+  // Replay state
+  const [replayActive, setReplayActive] = useState(false);
+  const [replayConnected, setReplayConnected] = useState(false);
+  const [replayPlaying, setReplayPlaying] = useState(false);
+  const [replaySpeed, setReplaySpeed] = useState(1);
+  const [replayCursor, setReplayCursor] = useState(0);
+  const [replayTotal, setReplayTotal] = useState(0);
+  const [replayBars, setReplayBars] = useState<OhlcvBar[]>([]);
+  const [replayIndicators, setReplayIndicators] = useState<IndicatorOutput[]>([]);
+  const wsRef = useRef<WebSocket | null>(null);
+  const layoutHydratedRef = useRef(false);
+
+  const currentVault = useMemo(
+    () => vaults.find((v) => v.dataset_id === vaultId) || null,
+    [vaults, vaultId],
+  );
+
+  const filteredSymbols = useMemo(() => {
+    if (!currentVault) return [];
+    const q = symbolFilter.trim().toLowerCase();
+    if (!q) return currentVault.symbols;
+    return currentVault.symbols.filter((s) => {
+      const sec = currentVault.symbol_sectors[s] || "";
+      return s.toLowerCase().includes(q) || sec.toLowerCase().includes(q);
+    });
+  }, [currentVault, symbolFilter]);
+
+  // Bootstrap metadata & saved layout
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const [h, vList, indCat, stratCat, artList, savedLayout] = await Promise.all([
+          api.health(),
+          api.listVaults(),
+          api.indicatorCatalog(),
+          api.strategyCatalog(),
+          api.listArtifacts(),
+          api.getLayout().catch(() => null),
+        ]);
+        if (!alive) return;
+        setHealth(h);
+        setVaults(vList);
+        setIndicatorCatalog(indCat);
+        setStrategies(stratCat);
+        setArtifacts(artList);
+
+        const defaultVault =
+          (savedLayout &&
+            typeof savedLayout.vault_id === "string" &&
+            vList.find((v) => v.dataset_id === savedLayout.vault_id)) ||
+          vList[0];
+
+        if (defaultVault) {
+          setVaultId(defaultVault.dataset_id);
+          const savedSym =
+            savedLayout &&
+            typeof savedLayout.symbol === "string" &&
+            defaultVault.symbols.includes(savedLayout.symbol)
+              ? savedLayout.symbol
+              : defaultVault.symbols[0] || "";
+          setSymbol(savedSym);
+          const savedTf =
+            savedLayout &&
+            typeof savedLayout.timeframe === "string" &&
+            defaultVault.supported_timeframes.includes(savedLayout.timeframe as Timeframe)
+              ? (savedLayout.timeframe as Timeframe)
+              : defaultVault.native_timeframe;
+          setTimeframe(savedTf);
+          setIsCutoff(defaultVault.is_cutoff);
+        }
+
+        if (savedLayout && Array.isArray(savedLayout.indicators)) {
+          setActiveIndicators(savedLayout.indicators as ActiveIndicatorConfig[]);
+        } else if (indCat.length >= 2) {
+          // Helpful starter stack: EMA Ribbon + RSI
+          const ema = indCat.find((i) => i.id === "ema_ribbon");
+          const rsi = indCat.find((i) => i.id === "rsi");
+          const initStack: ActiveIndicatorConfig[] = [];
+          for (const entry of [ema, rsi]) {
+            if (!entry) continue;
+            const defaults: Record<string, unknown> = {};
+            for (const ps of entry.param_schema) defaults[ps.key] = ps.default_value;
+            initStack.push({
+              instance_id: `${entry.id}_1`,
+              indicator_id: entry.id,
+              params: defaults,
+              visible: true,
+            });
+          }
+          setActiveIndicators(initStack);
+        }
+        layoutHydratedRef.current = true;
+      } catch (e) {
+        if (alive) setGlobalError(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Persist workspace layout & stacked indicators to SQLite
+  useEffect(() => {
+    if (!layoutHydratedRef.current || !vaultId || !symbol) return;
+    const timer = window.setTimeout(() => {
+      api
+        .saveLayout({
+          vault_id: vaultId,
+          symbol,
+          timeframe,
+          indicators: activeIndicators,
+        })
+        .catch(() => {});
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [vaultId, symbol, timeframe, activeIndicators]);
+
+  // Load IS-blinded OHLCV bars + persisted SQLite drawings + recent runs on scope change
+  useEffect(() => {
+    if (!vaultId || !symbol) return;
+    let alive = true;
+    setGlobalError(null);
+    Promise.all([
+      api.getBars(vaultId, symbol, timeframe),
+      api.listDrawings(vaultId, symbol, timeframe),
+      api.listRuns(vaultId),
+    ])
+      .then(([barRes, drwList, runList]) => {
+        if (!alive) return;
+        setBars(barRes.bars);
+        setIsCutoff(barRes.is_cutoff);
+        setDrawings(drwList);
+        setRecentRuns(runList);
+        setSelectedDrawingId(null);
+      })
+      .catch((e) => {
+        if (alive) setGlobalError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [vaultId, symbol, timeframe]);
+
+  // Compute stacked Rust indicators (debounced 90ms) when not in replay mode
+  useEffect(() => {
+    if (replayActive || !vaultId || !symbol) return;
+    if (activeIndicators.filter((i) => i.visible).length === 0) {
+      setIndicatorOutputs([]);
+      return;
+    }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      api
+        .computeIndicators(vaultId, symbol, timeframe, activeIndicators)
+        .then((outs) => {
+          if (alive) setIndicatorOutputs(outs);
+        })
+        .catch(() => {});
+    }, 90);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [vaultId, symbol, timeframe, activeIndicators, replayActive]);
+
+  // Keyboard shortcuts (Escape cancels drawing tool, Delete removes selected drawing)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setActiveTool("cursor");
+        setSelectedDrawingId(null);
+      }
+      if ((e.key === "Delete" || e.key === "Backspace") && selectedDrawingId) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        handleDeleteSelectedDrawing();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  // WebSocket Causal Replay lifecycle
+  useEffect(() => {
+    if (!replayActive || !vaultId || !symbol) {
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      setReplayConnected(false);
+      setReplayPlaying(false);
+      return;
+    }
+
+    const ws = new WebSocket(replayWsUrl());
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      setReplayConnected(true);
+      ws.send(
+        JSON.stringify({
+          type: "init",
+          vault_id: vaultId,
+          symbol,
+          timeframe,
+          start_index: Math.min(120, Math.max(20, Math.floor(bars.length * 0.2))),
+          indicators: activeIndicators
+            .filter((i) => i.visible)
+            .map((i) => ({
+              instance_id: i.instance_id,
+              indicator_id: i.indicator_id,
+              params: i.params,
+            })),
+        }),
+      );
+    };
+
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data) as ReplayServerMsg;
+        if (msg.type === "snapshot") {
+          setReplayBars(msg.bars);
+          setReplayIndicators(msg.indicators);
+          setReplayCursor(msg.cursor);
+          setReplayTotal(msg.total_bars);
+          setReplayPlaying(msg.playing);
+          setReplaySpeed(msg.speed);
+          setIsCutoff(msg.is_cutoff);
+        } else if (msg.type === "bar_tick") {
+          setReplayBars((prev) => [...prev, msg.bar]);
+          setReplayIndicators((prev) => {
+            if (prev.length === 0) return msg.indicators;
+            return prev.map((existing) => {
+              const inc = msg.indicators.find(
+                (i) => i.instance_id === existing.instance_id,
+              );
+              if (!inc) return existing;
+              return {
+                ...existing,
+                series: existing.series.map((s) => {
+                  const incSer = inc.series.find((x) => x.id === s.id);
+                  if (!incSer || incSer.points.length === 0) return s;
+                  return {
+                    ...s,
+                    points: [...s.points, ...incSer.points],
+                  };
+                }),
+              };
+            });
+          });
+          setReplayCursor(msg.cursor);
+          setReplayTotal(msg.total_bars);
+          setReplayPlaying(msg.playing);
+          setReplaySpeed(msg.speed);
+        } else if (msg.type === "status") {
+          setReplayCursor(msg.cursor);
+          setReplayTotal(msg.total_bars);
+          setReplayPlaying(msg.playing);
+          setReplaySpeed(msg.speed);
+        } else if (msg.type === "error") {
+          setGlobalError(msg.message);
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    };
+
+    ws.onclose = () => {
+      setReplayConnected(false);
+      setReplayPlaying(false);
+    };
+
+    return () => {
+      ws.close();
+      wsRef.current = null;
+    };
+  }, [replayActive, vaultId, symbol, timeframe]);
+
+  // Push indicator updates into live WS replay session
+  useEffect(() => {
+    if (!replayActive || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    wsRef.current.send(
+      JSON.stringify({
+        type: "update_indicators",
+        indicators: activeIndicators
+          .filter((i) => i.visible)
+          .map((i) => ({
+            instance_id: i.instance_id,
+            indicator_id: i.indicator_id,
+            params: i.params,
+          })),
+      }),
+    );
+  }, [activeIndicators, replayActive]);
+
+  const sendReplayCmd = useCallback((cmd: Record<string, unknown>) => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(cmd));
+    }
+  }, []);
+
+  const handleVaultChange = (newVaultId: string) => {
+    setReplayActive(false);
+    setVaultId(newVaultId);
+    setSymbolFilter("");
+    const v = vaults.find((x) => x.dataset_id === newVaultId);
+    if (v) {
+      setSymbol(v.symbols[0] || "");
+      if (!v.supported_timeframes.includes(timeframe)) {
+        setTimeframe(v.native_timeframe);
+      }
+      setIsCutoff(v.is_cutoff);
+    }
+  };
+
+  const handleCreateDrawing = (drawing: DrawingRecord) => {
+    setDrawings((prev) => [...prev, drawing]);
+    api.upsertDrawing(drawing).catch((e) => {
+      setGlobalError(e instanceof Error ? e.message : String(e));
+    });
+  };
+
+  const handleDeleteSelectedDrawing = () => {
+    if (!selectedDrawingId) return;
+    const target = selectedDrawingId;
+    setDrawings((prev) => prev.filter((d) => d.id !== target));
+    setSelectedDrawingId(null);
+    api.deleteDrawing(target).catch(() => {});
+  };
+
+  const handleClearDrawings = () => {
+    setDrawings([]);
+    setSelectedDrawingId(null);
+    api.clearDrawings(vaultId, symbol, timeframe).catch(() => {});
+  };
+
+  const handleAddIndicator = (entry: IndicatorCatalogEntry) => {
+    const defaults: Record<string, unknown> = {};
+    for (const ps of entry.param_schema) defaults[ps.key] = ps.default_value;
+    const inst: ActiveIndicatorConfig = {
+      instance_id: `${entry.id}_${Date.now().toString(36).slice(-4)}`,
+      indicator_id: entry.id,
+      params: defaults,
+      visible: true,
+    };
+    setActiveIndicators((prev) => [...prev, inst]);
+  };
+
+  const handleUpdateIndicatorParam = (
+    instanceId: string,
+    key: string,
+    value: unknown,
+  ) => {
+    setActiveIndicators((prev) =>
+      prev.map((i) =>
+        i.instance_id === instanceId
+          ? { ...i, params: { ...i.params, [key]: value } }
+          : i,
+      ),
+    );
+  };
+
+  const handleToggleIndicatorVisible = (instanceId: string) => {
+    setActiveIndicators((prev) =>
+      prev.map((i) =>
+        i.instance_id === instanceId ? { ...i, visible: !i.visible } : i,
+      ),
+    );
+  };
+
+  const handleRemoveIndicator = (instanceId: string) => {
+    setActiveIndicators((prev) => prev.filter((i) => i.instance_id !== instanceId));
+  };
+
+  const handleRunStrategy = async (payload: {
+    strategy_id: string;
+    params: Record<string, unknown>;
+    slippage_bps: number;
+    commission_bps: number;
+    n_folds: number;
+  }) => {
+    setFalsLoading(true);
+    setFalsError(null);
+    try {
+      const res = await api.runFalsification({
+        vault_id: vaultId,
+        symbol,
+        timeframe,
+        ...payload,
+      });
+      setFalsification(res);
+      api.listRuns(vaultId).then(setRecentRuns).catch(() => {});
+    } catch (e) {
+      setFalsError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFalsLoading(false);
+    }
+  };
+
+  const handleLoadArtifact = async (artifactId: string) => {
+    setFalsLoading(true);
+    setFalsError(null);
+    try {
+      const res = await api.loadArtifact(artifactId);
+      setFalsification(res);
+      if (res.vault_id && vaults.some((v) => v.dataset_id === res.vault_id)) {
+        const targetVault = vaults.find((v) => v.dataset_id === res.vault_id)!;
+        setVaultId(targetVault.dataset_id);
+        if (res.symbol && targetVault.symbols.includes(res.symbol)) {
+          setSymbol(res.symbol);
+        } else if (targetVault.symbols.length > 0) {
+          setSymbol(targetVault.symbols[0]);
+        }
+      }
+    } catch (e) {
+      setFalsError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFalsLoading(false);
+    }
+  };
+
+  const displayBars = replayActive ? replayBars : bars;
+  const displayIndicators = replayActive ? replayIndicators : indicatorOutputs;
+  const currentReplayDate =
+    replayBars.length > 0 ? replayBars[replayBars.length - 1].date_str : "";
+
+  return (
+    <div className="app-shell">
+      {/* Top Workbench Header */}
+      <header className="topbar">
+        <div className="brand">
+          <Flame size={17} color="#f59e0b" />
+          <span>PYRITE</span>
+          <span className="brand-sub">FALSIFICATION LAB</span>
+        </div>
+
+        <select
+          className="select-input"
+          value={vaultId}
+          onChange={(e) => handleVaultChange(e.target.value)}
+          title="Blinded Vault Selector"
+        >
+          {vaults.map((v) => (
+            <option key={v.dataset_id} value={v.dataset_id}>
+              {v.dataset_id} ({v.n_symbols} syms)
+            </option>
+          ))}
+        </select>
+
+        {currentVault && currentVault.n_symbols > 25 && (
+          <input
+            type="text"
+            className="text-input"
+            style={{ width: 110 }}
+            placeholder="Filter sym..."
+            value={symbolFilter}
+            onChange={(e) => setSymbolFilter(e.target.value)}
+          />
+        )}
+
+        <select
+          className="select-input mono"
+          value={symbol}
+          onChange={(e) => {
+            setReplayActive(false);
+            setSymbol(e.target.value);
+          }}
+          title="Symbol Selector"
+        >
+          {filteredSymbols.map((s) => {
+            const sec = currentVault?.symbol_sectors[s];
+            return (
+              <option key={s} value={s}>
+                {s}
+                {sec ? ` [${sec}]` : ""}
+              </option>
+            );
+          })}
+        </select>
+
+        <div className="tf-group" title="Polars Timeframe Resampler">
+          {ALL_TIMEFRAMES.map((tf) => {
+            const supported = currentVault
+              ? currentVault.supported_timeframes.includes(tf)
+              : tf === "1d";
+            return (
+              <button
+                key={tf}
+                type="button"
+                className={`tf-btn ${timeframe === tf ? "active" : ""}`}
+                disabled={!supported}
+                onClick={() => {
+                  setReplayActive(false);
+                  setTimeframe(tf);
+                }}
+              >
+                {tf.toUpperCase()}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Always-Visible Hard IS Cutoff Badge */}
+        <div
+          className="is-cutoff-badge"
+          title={`Hard In-Sample ceiling enforced in pyrite-core. OOS-1 & OOS-2 are blocked by default. Audit log overrides: ${health?.oos_audit_entries ?? 0}`}
+        >
+          <Shield size={13} />
+          <span>IS CUTOFF: {isCutoff || "LOADING"}</span>
+          <span style={{ opacity: 0.7 }}>· OOS LOCKED</span>
+        </div>
+
+        <div className="topbar-spacer" />
+
+        {health && (
+          <span className="mono" style={{ fontSize: 10, color: "#64748b" }}>
+            RUST · {health.vault_count} VAULTS · OOS AUDITS: {health.oos_audit_entries}
+          </span>
+        )}
+      </header>
+
+      {/* Causal WebSocket Replay Bar */}
+      <ReplayControls
+        active={replayActive}
+        connected={replayConnected}
+        playing={replayPlaying}
+        speed={replaySpeed}
+        cursor={replayCursor}
+        totalBars={replayTotal}
+        currentDate={currentReplayDate}
+        isCutoff={isCutoff}
+        onToggleReplay={() => setReplayActive((v) => !v)}
+        onPlay={() => sendReplayCmd({ type: "play" })}
+        onPause={() => sendReplayCmd({ type: "pause" })}
+        onStep={() => sendReplayCmd({ type: "step" })}
+        onSetSpeed={(sp) => sendReplayCmd({ type: "set_speed", speed: sp })}
+        onSeekDate={(date) => sendReplayCmd({ type: "seek_date", date })}
+        onSeekIndex={(index) => sendReplayCmd({ type: "seek_index", index })}
+      />
+
+      {globalError && (
+        <div style={{ padding: "6px 12px" }}>
+          <div className="error-banner">{globalError}</div>
+        </div>
+      )}
+
+      {/* Main 3-Column Workbench */}
+      <div className="workspace-body">
+        <DrawingToolbar
+          activeTool={activeTool}
+          onSelectTool={setActiveTool}
+          drawColor={drawColor}
+          onChangeColor={setDrawColor}
+          selectedDrawingId={selectedDrawingId}
+          onDeleteSelected={handleDeleteSelectedDrawing}
+          drawingCount={drawings.length}
+          onClearAll={handleClearDrawings}
+        />
+
+        <ChartCanvas
+          vaultId={vaultId}
+          symbol={symbol}
+          timeframe={timeframe}
+          bars={displayBars}
+          indicators={displayIndicators}
+          drawings={drawings}
+          activeTool={activeTool}
+          drawColor={drawColor}
+          selectedDrawingId={selectedDrawingId}
+          onSelectDrawing={setSelectedDrawingId}
+          onCreateDrawing={handleCreateDrawing}
+          onResetTool={() => setActiveTool("cursor")}
+          falsification={falsification}
+          replayMode={replayActive}
+        />
+
+        <aside className="right-drawer">
+          <div className="drawer-tabs">
+            <button
+              type="button"
+              className={`drawer-tab ${drawerTab === "falsification" ? "active" : ""}`}
+              onClick={() => setDrawerTab("falsification")}
+            >
+              <FlaskConical size={14} />
+              Falsification
+            </button>
+            <button
+              type="button"
+              className={`drawer-tab ${drawerTab === "indicators" ? "active" : ""}`}
+              onClick={() => setDrawerTab("indicators")}
+            >
+              <Layers size={14} />
+              Indicators ({activeIndicators.length})
+            </button>
+          </div>
+
+          <div className="drawer-content">
+            {drawerTab === "falsification" ? (
+              <FalsificationPanel
+                vaultId={vaultId}
+                symbol={symbol}
+                timeframe={timeframe}
+                strategies={strategies}
+                artifacts={artifacts}
+                recentRuns={recentRuns}
+                activeResult={falsification}
+                loading={falsLoading}
+                error={falsError}
+                onRunStrategy={handleRunStrategy}
+                onLoadArtifact={handleLoadArtifact}
+                onClearResult={() => setFalsification(null)}
+              />
+            ) : (
+              <IndicatorDrawer
+                catalog={indicatorCatalog}
+                activeIndicators={activeIndicators}
+                onAdd={handleAddIndicator}
+                onUpdateParam={handleUpdateIndicatorParam}
+                onToggleVisible={handleToggleIndicatorVisible}
+                onRemove={handleRemoveIndicator}
+              />
+            )}
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+};

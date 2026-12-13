@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { Plus, Eye, EyeOff, Trash2, Layers } from "lucide-react";
+import React, { useMemo, useState } from "react";
+import { Plus, Eye, EyeOff, Trash2, Layers, Search } from "lucide-react";
 import type {
   ActiveIndicatorConfig,
   IndicatorCatalogEntry,
@@ -23,10 +23,44 @@ export const IndicatorDrawer: React.FC<IndicatorDrawerProps> = ({
   onToggleVisible,
   onRemove,
 }) => {
+  const [selectedCategory, setSelectedCategory] = useState<string>("ALL");
+  const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedId, setSelectedId] = useState<string>("");
 
-  const effectiveId = selectedId || catalog[0]?.id || "";
-  const selectedEntry = catalog.find((c) => c.id === effectiveId);
+  const categories = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const item of catalog) {
+      const cat = item.category || "Pyrite Core";
+      if (!seen.has(cat)) {
+        seen.add(cat);
+        list.push(cat);
+      }
+    }
+    return list;
+  }, [catalog]);
+
+  const filteredCatalog = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return catalog.filter((item) => {
+      if (selectedCategory !== "ALL" && item.category !== selectedCategory) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.id.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q)
+      );
+    });
+  }, [catalog, selectedCategory, searchQuery]);
+
+  const effectiveId =
+    filteredCatalog.some((c) => c.id === selectedId)
+      ? selectedId
+      : filteredCatalog[0]?.id || "";
+  const selectedEntry = filteredCatalog.find((c) => c.id === effectiveId);
 
   const renderParamControl = (
     inst: ActiveIndicatorConfig,
@@ -112,41 +146,98 @@ export const IndicatorDrawer: React.FC<IndicatorDrawerProps> = ({
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div className="card">
         <div className="card-header">
-          <span className="card-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <span
+            className="card-title"
+            style={{ display: "flex", alignItems: "center", gap: 6 }}
+          >
             <Layers size={14} color="#f59e0b" />
-            Add Rust Indicator (Unlimited Stack)
+            Indicator Library ({catalog.length})
           </span>
           <span className="mono" style={{ fontSize: 11, color: "#94a3b8" }}>
             {activeIndicators.length} active
           </span>
         </div>
 
-        <div style={{ display: "flex", gap: 6 }}>
-          <select
-            className="select-input"
-            style={{ flex: 1 }}
-            value={effectiveId}
-            onChange={(e) => setSelectedId(e.target.value)}
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <div style={{ display: "flex", gap: 6 }}>
+            <select
+              className="select-input"
+              style={{ flex: 1 }}
+              value={selectedCategory}
+              onChange={(e) => setSelectedCategory(e.target.value)}
+            >
+              <option value="ALL">All Categories ({catalog.length})</option>
+              {categories.map((cat) => {
+                const cnt = catalog.filter((c) => c.category === cat).length;
+                return (
+                  <option key={cat} value={cat}>
+                    {cat} ({cnt})
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              position: "relative",
+            }}
           >
-            {catalog.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} ({c.placement === "price_overlay" ? "Overlay" : "Sub-Pane"})
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={!selectedEntry}
-            onClick={() => selectedEntry && onAdd(selectedEntry)}
-          >
-            <Plus size={13} />
-            Stack
-          </button>
+            <Search
+              size={12}
+              color="#64748b"
+              style={{ position: "absolute", left: 8, pointerEvents: "none" }}
+            />
+            <input
+              type="text"
+              className="text-input"
+              style={{ paddingLeft: 26, width: "100%" }}
+              placeholder="Filter (e.g. MACD, BBANDS, CDL, NATR, Kaufman)..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+          </div>
+
+          <div style={{ display: "flex", gap: 6 }}>
+            <select
+              className="select-input"
+              style={{ flex: 1 }}
+              value={effectiveId}
+              onChange={(e) => setSelectedId(e.target.value)}
+            >
+              {filteredCatalog.length === 0 ? (
+                <option value="">No matching indicators</option>
+              ) : (
+                filteredCatalog.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.placement === "price_overlay" ? "Overlay" : "Sub-Pane"})
+                  </option>
+                ))
+              )}
+            </select>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={!selectedEntry}
+              onClick={() => selectedEntry && onAdd(selectedEntry)}
+            >
+              <Plus size={13} />
+              Stack
+            </button>
+          </div>
         </div>
 
         {selectedEntry && (
           <div style={{ fontSize: 11, color: "#94a3b8", lineHeight: 1.4 }}>
+            <span
+              className="mono"
+              style={{ color: "#f59e0b", marginRight: 6, fontSize: 10 }}
+            >
+              [{selectedEntry.category}]
+            </span>
             {selectedEntry.description}
           </div>
         )}
@@ -157,7 +248,7 @@ export const IndicatorDrawer: React.FC<IndicatorDrawerProps> = ({
           className="card"
           style={{ color: "#64748b", textAlign: "center", padding: 18 }}
         >
-          No indicators stacked yet. Stack EMA Ribbon, ATR Bands, Anchored VWAP, RSI, or Realized Volatility Regime above.
+          No indicators stacked yet. Browse all {catalog.length} native Rust &amp; TA-Lib indicators above (Overlap, Momentum, Volatility, Volume, Cycle, Pattern Recognition, and build-A-bot Lab Features).
         </div>
       ) : (
         activeIndicators.map((inst) => {
@@ -168,8 +259,14 @@ export const IndicatorDrawer: React.FC<IndicatorDrawerProps> = ({
               <div className="card-header">
                 <div>
                   <div className="card-title">{entry.name}</div>
-                  <div className="mono" style={{ fontSize: 10, color: "#64748b" }}>
-                    {entry.placement === "price_overlay" ? "OVERLAY" : "SUB-PANE"} · {inst.instance_id}
+                  <div
+                    className="mono"
+                    style={{ fontSize: 10, color: "#64748b" }}
+                  >
+                    {entry.placement === "price_overlay"
+                      ? "OVERLAY"
+                      : "SUB-PANE"}{" "}
+                    · {entry.category}
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 4 }}>

@@ -1,4 +1,5 @@
 use crate::config::PyriteConfig;
+use crate::falsification::drawdowns::{detect_drawdown_events, DrawdownEvent};
 use crate::falsification::runner::{
     KillGateCheck, KillGateScorecard, TimeValuePoint, TradeMarker,
 };
@@ -43,6 +44,8 @@ pub struct LoadedArtifact {
     pub equity_curve: Vec<TimeValuePoint>,
     pub drawdown_curve: Vec<TimeValuePoint>,
     pub trade_markers: Vec<TradeMarker>,
+    #[serde(default)]
+    pub drawdown_events: Vec<DrawdownEvent>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -377,9 +380,10 @@ fn load_standard_json_artifact(
         scorecard,
         walk_forward_folds: wf,
         regime_blocks: rb,
-        equity_curve,
+        equity_curve: equity_curve.clone(),
         drawdown_curve,
         trade_markers,
+        drawdown_events: detect_drawdown_events(&equity_curve, None, 6),
     })
 }
 
@@ -558,9 +562,10 @@ fn load_ledger_trial_artifact(
         scorecard,
         walk_forward_folds: wf,
         regime_blocks: rb,
-        equity_curve,
+        equity_curve: equity_curve.clone(),
         drawdown_curve,
         trade_markers: Vec::new(),
+        drawdown_events: detect_drawdown_events(&equity_curve, None, 6),
     })
 }
 
@@ -666,9 +671,10 @@ fn load_reprice_parquet_artifact(path: &Path) -> Result<LoadedArtifact> {
         scorecard,
         walk_forward_folds: wf,
         regime_blocks: rb,
-        equity_curve,
+        equity_curve: equity_curve.clone(),
         drawdown_curve,
         trade_markers: markers,
+        drawdown_events: detect_drawdown_events(&equity_curve, None, 6),
     })
 }
 
@@ -768,9 +774,10 @@ fn load_behavior_ledger_parquet(path: &Path) -> Result<LoadedArtifact> {
         scorecard,
         walk_forward_folds: wf,
         regime_blocks: rb,
-        equity_curve,
+        equity_curve: equity_curve.clone(),
         drawdown_curve,
         trade_markers: markers,
+        drawdown_events: detect_drawdown_events(&equity_curve, None, 6),
     })
 }
 

@@ -9,15 +9,15 @@ use serde_json::{json, Value};
 pub struct RsiIndicator;
 
 impl Indicator for RsiIndicator {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "rsi"
     }
 
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "RSI"
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "Wilder-smoothed Relative Strength Index oscillator (0..100)."
     }
 

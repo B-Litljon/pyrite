@@ -1,6 +1,8 @@
 pub mod atr_bands;
+pub mod bab_features;
 pub mod ema_ribbon;
 pub mod rsi;
+pub mod talib_ffi;
 pub mod vol_regime;
 pub mod vwap_anchored;
 
@@ -80,6 +82,7 @@ pub struct IndicatorOutput {
 pub struct IndicatorCatalogEntry {
     pub id: String,
     pub name: String,
+    pub category: String,
     pub description: String,
     pub placement: IndicatorPlacement,
     pub param_schema: Vec<ParamSchema>,
@@ -94,9 +97,12 @@ pub struct IndicatorInstanceRequest {
 }
 
 pub trait Indicator: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn name(&self) -> &'static str;
-    fn description(&self) -> &'static str;
+    fn id(&self) -> &str;
+    fn name(&self) -> &str;
+    fn category(&self) -> &str {
+        "Pyrite Core"
+    }
+    fn description(&self) -> &str;
     fn placement(&self) -> IndicatorPlacement;
     fn param_schema(&self) -> Vec<ParamSchema>;
     fn compute(
@@ -125,11 +131,24 @@ impl IndicatorRegistry {
             order: Vec::new(),
             map: HashMap::new(),
         };
+        // 1. Pyrite Core starter indicators
         reg.register(Arc::new(ema_ribbon::EmaRibbonIndicator));
         reg.register(Arc::new(atr_bands::AtrBandsIndicator));
         reg.register(Arc::new(rsi::RsiIndicator));
         reg.register(Arc::new(vol_regime::VolRegimeIndicator));
         reg.register(Arc::new(vwap_anchored::AnchoredVwapIndicator));
+
+        // 2. build-A-bot custom non-TA-Lib lab & V3 feature families
+        reg.register(Arc::new(bab_features::BabV3MicrostructureIndicator));
+        reg.register(Arc::new(bab_features::BabLabMicrostructureIndicator));
+        reg.register(Arc::new(bab_features::BabVolTermStructureIndicator));
+        reg.register(Arc::new(bab_features::BabRegimeAutocorrIndicator));
+
+        // 3. Full native C TA-Lib catalog (dynamically loaded from libta_lib.so if installed)
+        for ta_ind in talib_ffi::discover_talib_indicators() {
+            reg.register(ta_ind);
+        }
+
         reg
     }
 
@@ -148,6 +167,7 @@ impl IndicatorRegistry {
             .map(|ind| IndicatorCatalogEntry {
                 id: ind.id().to_string(),
                 name: ind.name().to_string(),
+                category: ind.category().to_string(),
                 description: ind.description().to_string(),
                 placement: ind.placement(),
                 param_schema: ind.param_schema(),
@@ -219,6 +239,25 @@ pub(crate) fn compute_ema_series(closes: &[f64], period: usize) -> Vec<Option<f6
     for i in period..n {
         ema = alpha * closes[i] + (1.0 - alpha) * ema;
         out[i] = Some(ema);
+    }
+    out
+}
+
+pub(crate) fn compute_sma_series(vals: &[f64], period: usize) -> Vec<Option<f64>> {
+    let n = vals.len();
+    let mut out = vec![None; n];
+    if period == 0 || n < period {
+        return out;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        sum += vals[i];
+        if i >= period {
+            sum -= vals[i - period];
+        }
+        if i + 1 >= period {
+            out[i] = Some(sum / (period as f64));
+        }
     }
     out
 }

@@ -13,15 +13,15 @@ const RIBBON_PALETTE: [&str; 8] = [
 ];
 
 impl Indicator for EmaRibbonIndicator {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "ema_ribbon"
     }
 
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "EMA Ribbon"
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "Causal multi-period exponential moving average ribbon for trend structure."
     }
 
@@ -85,7 +85,7 @@ impl Indicator for EmaRibbonIndicator {
             let vals = compute_ema_series(&closes, period);
             let points = bars
                 .iter()
-                .zip(vals.into_iter())
+                .zip(vals)
                 .map(|(b, v)| IndicatorPoint {
                     time: b.time,
                     value: v,

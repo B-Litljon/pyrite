@@ -1,5 +1,7 @@
 use crate::indicators::atr_bands::compute_wilder_atr;
-use crate::indicators::{param_f64, param_i64, ParamSchema, ParamType};
+use crate::indicators::{
+    compute_ema_series, compute_sma_series, param_f64, param_i64, ParamSchema, ParamType,
+};
 use crate::vault::{OhlcvBar, VaultPanel};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -171,6 +173,11 @@ impl StrategyRegistry {
         reg.register(Arc::new(EtfVolManagedCorrRiskParity));
         reg.register(Arc::new(CryptoVolManagedTsmom));
         reg.register(Arc::new(DonchianAtrBreakout));
+        reg.register(Arc::new(SmaCrossoverStrategy));
+        reg.register(Arc::new(BollingerBreakoutStrategy));
+        reg.register(Arc::new(RsiMeanReversionStrategy));
+        reg.register(Arc::new(MacdEmaMomentumStrategy));
+        reg.register(Arc::new(NatrPpoRegimeRouterStrategy));
         reg
     }
 
@@ -363,12 +370,12 @@ impl Strategy for EtfVolManagedCorrRiskParity {
                 let trend_gate = 0.3 + 0.7 / (1.0 + (-2.0 * trend_z).exp());
 
                 let avg_pos_corr = if n_active > 1 {
-                    let mut sum_pos = 0.0;
-                    for k in 0..n_active {
-                        if k != i {
-                            sum_pos += corr[i][k].max(0.0);
-                        }
-                    }
+                    let sum_pos: f64 = corr[i]
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| k != i)
+                        .map(|(_, &c)| c.max(0.0))
+                        .sum();
                     sum_pos / ((n_active - 1) as f64)
                 } else {
                     0.0
@@ -423,9 +430,9 @@ impl Strategy for EtfVolManagedCorrRiskParity {
             let vix_t = panel.vix[t];
             let vix_z = if vix_t.is_finite() {
                 let mut valid = Vec::with_capacity(vix_win);
-                for tau in (t + 1 - vix_win)..=t {
-                    if panel.vix[tau].is_finite() {
-                        valid.push(panel.vix[tau]);
+                for &v_tau in &panel.vix[(t + 1 - vix_win)..=t] {
+                    if v_tau.is_finite() {
+                        valid.push(v_tau);
                     }
                 }
                 if valid.len() >= min_vix_cnt {
@@ -520,8 +527,8 @@ fn compute_pairwise_corr(
     let n_cols = active_cols.len();
     let n_rows = end - start;
     let mut corr = vec![vec![0.0f64; n_cols]; n_cols];
-    for i in 0..n_cols {
-        corr[i][i] = 1.0;
+    for (i, row) in corr.iter_mut().enumerate().take(n_cols) {
+        row[i] = 1.0;
     }
     if n_cols <= 1 || n_rows < 2 {
         return corr;
@@ -690,7 +697,7 @@ impl Strategy for CryptoVolManagedTsmom {
         let mut prev_w = vec![0.0f64; n_len];
 
         for t in warmup..t_len {
-            if (t - warmup) % cadence != 0 {
+            if !(t - warmup).is_multiple_of(cadence) {
                 weights[t] = prev_w.clone();
                 continue;
             }
@@ -700,16 +707,18 @@ impl Strategy for CryptoVolManagedTsmom {
             let mut raw = vec![0.0f64; m];
 
             for (lk, &si) in spot_idxs.iter().enumerate() {
-                let mut sum = 0.0;
-                for tau in (t + 1 - vol_win)..=t {
-                    sum += log_ret[tau][si];
-                }
+                let sum: f64 = log_ret[(t + 1 - vol_win)..=t]
+                    .iter()
+                    .map(|row| row[si])
+                    .sum();
                 let mean = sum / (vol_win as f64);
-                let mut sq = 0.0;
-                for tau in (t + 1 - vol_win)..=t {
-                    let d = log_ret[tau][si] - mean;
-                    sq += d * d;
-                }
+                let sq: f64 = log_ret[(t + 1 - vol_win)..=t]
+                    .iter()
+                    .map(|row| {
+                        let d = row[si] - mean;
+                        d * d
+                    })
+                    .sum();
                 let sd = (sq / ((vol_win - 1) as f64)).sqrt() * ann_sqrt;
                 let vol = if sd.is_finite() && sd > 0.15 { sd } else { 0.85 };
                 vols[lk] = vol;
@@ -903,6 +912,912 @@ impl Strategy for DonchianAtrBreakout {
                     pos = -1.0;
                     stop_price = c + atr_mult * cur_atr;
                 }
+            }
+
+            weights[t] = pos;
+        }
+        Ok(weights)
+    }
+}
+
+// =========================================================================
+// Shared Causal Indicator Helpers for build-A-bot Concrete Strategies
+// =========================================================================
+
+fn compute_wilder_rsi_series(closes: &[f64], period: usize) -> Vec<Option<f64>> {
+    let n = closes.len();
+    let mut out = vec![None; n];
+    if period == 0 || n <= period {
+        return out;
+    }
+    let mut avg_gain = 0.0;
+    let mut avg_loss = 0.0;
+    for i in 1..=period {
+        let diff = closes[i] - closes[i - 1];
+        if diff > 0.0 {
+            avg_gain += diff;
+        } else {
+            avg_loss += -diff;
+        }
+    }
+    avg_gain /= period as f64;
+    avg_loss /= period as f64;
+    let rsi_from = |g: f64, l: f64| -> f64 {
+        if l <= 1e-12 {
+            if g <= 1e-12 {
+                50.0
+            } else {
+                100.0
+            }
+        } else {
+            100.0 - 100.0 / (1.0 + g / l)
+        }
+    };
+    out[period] = Some(rsi_from(avg_gain, avg_loss));
+    let p_f = period as f64;
+    for i in (period + 1)..n {
+        let diff = closes[i] - closes[i - 1];
+        let gain = diff.max(0.0);
+        let loss = (-diff).max(0.0);
+        avg_gain = (avg_gain * (p_f - 1.0) + gain) / p_f;
+        avg_loss = (avg_loss * (p_f - 1.0) + loss) / p_f;
+        out[i] = Some(rsi_from(avg_gain, avg_loss));
+    }
+    out
+}
+
+type BandTriple = (Vec<Option<f64>>, Vec<Option<f64>>, Vec<Option<f64>>);
+
+fn compute_bbands_series(
+    closes: &[f64],
+    period: usize,
+    std_mult: f64,
+) -> BandTriple {
+    let n = closes.len();
+    let mut upper = vec![None; n];
+    let mut middle = vec![None; n];
+    let mut lower = vec![None; n];
+    if period < 2 || n < period {
+        return (upper, middle, lower);
+    }
+    for i in (period - 1)..n {
+        let slice = &closes[i + 1 - period..=i];
+        let mean = slice.iter().sum::<f64>() / (period as f64);
+        let var = slice.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (period as f64);
+        let sd = var.max(0.0).sqrt();
+        middle[i] = Some(mean);
+        upper[i] = Some(mean + std_mult * sd);
+        lower[i] = Some(mean - std_mult * sd);
+    }
+    (upper, middle, lower)
+}
+
+fn compute_macd_series(
+    closes: &[f64],
+    fast: usize,
+    slow: usize,
+    signal: usize,
+) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
+    let n = closes.len();
+    let ema_fast = compute_ema_series(closes, fast);
+    let ema_slow = compute_ema_series(closes, slow);
+    let mut macd = vec![None; n];
+    let mut valid_indices = Vec::new();
+    let mut valid_vals = Vec::new();
+    for i in 0..n {
+        if let (Some(f), Some(s)) = (ema_fast[i], ema_slow[i]) {
+            let v = f - s;
+            macd[i] = Some(v);
+            valid_indices.push(i);
+            valid_vals.push(v);
+        }
+    }
+    let sig_compact = compute_ema_series(&valid_vals, signal);
+    let mut sig_line = vec![None; n];
+    for (k, &orig_idx) in valid_indices.iter().enumerate() {
+        sig_line[orig_idx] = sig_compact[k];
+    }
+    (macd, sig_line)
+}
+
+fn trailing_pctile_rank(slice: &[Option<f64>], min_samples: usize) -> Option<f64> {
+    let finite: Vec<f64> = slice
+        .iter()
+        .filter_map(|v| v.filter(|x| x.is_finite()))
+        .collect();
+    if finite.len() < min_samples || finite.is_empty() {
+        return None;
+    }
+    let current = *finite.last()?;
+    let le_count = finite.iter().filter(|&&x| x <= current).count();
+    Some((le_count as f64) / (finite.len() as f64))
+}
+
+fn common_single_symbol_vaults() -> Vec<String> {
+    vec![
+        "multi_asset_etf_daily_20y_v1".to_string(),
+        "crypto_perp_daily_6y_v1".to_string(),
+        "g10_fx_daily_20y_v1".to_string(),
+        "intraday_equities_5m".to_string(),
+    ]
+}
+
+// =========================================================================
+// Concrete Strategy #4: build-A-bot `sma_crossover.py`
+// =========================================================================
+
+pub struct SmaCrossoverStrategy;
+
+impl Strategy for SmaCrossoverStrategy {
+    fn meta(&self) -> StrategySpecMeta {
+        StrategySpecMeta {
+            id: "sma_crossover".to_string(),
+            name: "SMA Dual Crossover (build-A-bot)".to_string(),
+            description: "Port of build-A-bot SMACrossoverStrategy: dual SMA crossover entries with Wilder ATR trailing stop protection.".to_string(),
+            scope: StrategyScope::SingleSymbol,
+            reference_blueprint: "src/strategies/concrete_strategies/sma_crossover.py".to_string(),
+            recommended_vaults: common_single_symbol_vaults(),
+            allow_short: true,
+            max_gross_leverage: 1.0,
+            max_position_weight: 1.0,
+            rebalance_cadence_bars: 1,
+            feature_lookback_bars: 65,
+            max_holding_bars: 30,
+            default_friction: FrictionConfig {
+                slippage_bps: 3.0,
+                commission_bps: 1.0,
+                spread_mult: 1.0,
+                delay_bars: 0,
+            },
+            kill_criteria: KillCriteriaConfig::default(),
+            param_schema: vec![
+                ParamSchema {
+                    key: "fast_period".to_string(),
+                    label: "Fast SMA Period".to_string(),
+                    description: "Fast simple moving average lookback".to_string(),
+                    param_type: ParamType::Int { min: 3, max: 100, step: 1 },
+                    default_value: json!(20),
+                },
+                ParamSchema {
+                    key: "slow_period".to_string(),
+                    label: "Slow SMA Period".to_string(),
+                    description: "Slow simple moving average lookback".to_string(),
+                    param_type: ParamType::Int { min: 10, max: 250, step: 1 },
+                    default_value: json!(50),
+                },
+                ParamSchema {
+                    key: "atr_period".to_string(),
+                    label: "ATR Period".to_string(),
+                    description: "Wilder ATR period for trailing stop".to_string(),
+                    param_type: ParamType::Int { min: 5, max: 50, step: 1 },
+                    default_value: json!(14),
+                },
+                ParamSchema {
+                    key: "atr_stop_mult".to_string(),
+                    label: "ATR Stop Mult".to_string(),
+                    description: "Trailing stop distance in ATR multiples".to_string(),
+                    param_type: ParamType::Float { min: 1.0, max: 6.0, step: 0.25 },
+                    default_value: json!(2.5),
+                },
+                ParamSchema {
+                    key: "allow_short".to_string(),
+                    label: "Allow Short".to_string(),
+                    description: "Enable short positions on bearish crossover".to_string(),
+                    param_type: ParamType::Bool,
+                    default_value: json!(false),
+                },
+            ],
+        }
+    }
+
+    fn generate_panel_weights(&self, panel: &VaultPanel, _params: &Value) -> Result<Vec<Vec<f64>>> {
+        Ok(vec![vec![0.0; panel.symbols.len()]; panel.dates_sec.len()])
+    }
+
+    fn generate_symbol_weights(&self, bars: &[OhlcvBar], params: &Value) -> Result<Vec<f64>> {
+        let fast_p = param_i64(params, "fast_period", 20, 3, 150) as usize;
+        let slow_p = (param_i64(params, "slow_period", 50, 10, 300) as usize).max(fast_p + 2);
+        let atr_p = param_i64(params, "atr_period", 14, 5, 60) as usize;
+        let atr_mult = param_f64(params, "atr_stop_mult", 2.5, 0.5, 8.0);
+        let allow_short = params
+            .get("allow_short")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let n = bars.len();
+        let mut weights = vec![0.0f64; n];
+        let warmup = slow_p.max(atr_p) + 2;
+        if n <= warmup {
+            return Ok(weights);
+        }
+
+        let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+        let fast_sma = compute_sma_series(&closes, fast_p);
+        let slow_sma = compute_sma_series(&closes, slow_p);
+        let atr = compute_wilder_atr(bars, atr_p);
+
+        let mut pos = 0.0f64;
+        let mut stop_price = 0.0f64;
+        for t in warmup..n {
+            let (Some(pf), Some(cf), Some(ps), Some(cs), Some(cur_atr)) = (
+                fast_sma[t - 1],
+                fast_sma[t],
+                slow_sma[t - 1],
+                slow_sma[t],
+                atr[t],
+            ) else {
+                weights[t] = pos;
+                continue;
+            };
+            let c = closes[t];
+            let bull_cross = pf <= ps && cf > cs;
+            let bear_cross = pf >= ps && cf < cs;
+
+            if pos > 0.0 {
+                stop_price = stop_price.max(c - atr_mult * cur_atr);
+                if bear_cross || c < stop_price {
+                    pos = 0.0;
+                }
+            } else if pos < 0.0 {
+                stop_price = stop_price.min(c + atr_mult * cur_atr);
+                if bull_cross || c > stop_price {
+                    pos = 0.0;
+                }
+            }
+
+            if pos == 0.0 {
+                if bull_cross {
+                    pos = 1.0;
+                    stop_price = c - atr_mult * cur_atr;
+                } else if allow_short && bear_cross {
+                    pos = -1.0;
+                    stop_price = c + atr_mult * cur_atr;
+                }
+            }
+
+            weights[t] = pos;
+        }
+        Ok(weights)
+    }
+}
+
+// =========================================================================
+// Concrete Strategy #5: build-A-bot `bollinger_breakout.py`
+// =========================================================================
+
+pub struct BollingerBreakoutStrategy;
+
+impl Strategy for BollingerBreakoutStrategy {
+    fn meta(&self) -> StrategySpecMeta {
+        StrategySpecMeta {
+            id: "bollinger_breakout".to_string(),
+            name: "Bollinger Band Breakout (build-A-bot)".to_string(),
+            description: "Port of build-A-bot BollingerBreakoutStrategy: upper/lower band breakout entries with middle-band & ATR trailing stop exits.".to_string(),
+            scope: StrategyScope::SingleSymbol,
+            reference_blueprint: "src/strategies/concrete_strategies/bollinger_breakout.py".to_string(),
+            recommended_vaults: common_single_symbol_vaults(),
+            allow_short: true,
+            max_gross_leverage: 1.0,
+            max_position_weight: 1.0,
+            rebalance_cadence_bars: 1,
+            feature_lookback_bars: 40,
+            max_holding_bars: 25,
+            default_friction: FrictionConfig {
+                slippage_bps: 3.0,
+                commission_bps: 1.0,
+                spread_mult: 1.0,
+                delay_bars: 0,
+            },
+            kill_criteria: KillCriteriaConfig::default(),
+            param_schema: vec![
+                ParamSchema {
+                    key: "bb_period".to_string(),
+                    label: "BB Period".to_string(),
+                    description: "Bollinger Bands lookback period".to_string(),
+                    param_type: ParamType::Int { min: 5, max: 100, step: 1 },
+                    default_value: json!(20),
+                },
+                ParamSchema {
+                    key: "bb_std".to_string(),
+                    label: "BB Std Mult".to_string(),
+                    description: "Standard deviation multiplier for bands".to_string(),
+                    param_type: ParamType::Float { min: 1.0, max: 4.0, step: 0.1 },
+                    default_value: json!(2.0),
+                },
+                ParamSchema {
+                    key: "atr_period".to_string(),
+                    label: "ATR Period".to_string(),
+                    description: "Wilder ATR period for trailing stop".to_string(),
+                    param_type: ParamType::Int { min: 5, max: 50, step: 1 },
+                    default_value: json!(14),
+                },
+                ParamSchema {
+                    key: "atr_stop_mult".to_string(),
+                    label: "ATR Stop Mult".to_string(),
+                    description: "Trailing stop distance in ATR multiples".to_string(),
+                    param_type: ParamType::Float { min: 1.0, max: 6.0, step: 0.25 },
+                    default_value: json!(2.5),
+                },
+                ParamSchema {
+                    key: "allow_short".to_string(),
+                    label: "Allow Short".to_string(),
+                    description: "Enable lower-band short breakdown entries".to_string(),
+                    param_type: ParamType::Bool,
+                    default_value: json!(false),
+                },
+            ],
+        }
+    }
+
+    fn generate_panel_weights(&self, panel: &VaultPanel, _params: &Value) -> Result<Vec<Vec<f64>>> {
+        Ok(vec![vec![0.0; panel.symbols.len()]; panel.dates_sec.len()])
+    }
+
+    fn generate_symbol_weights(&self, bars: &[OhlcvBar], params: &Value) -> Result<Vec<f64>> {
+        let bb_p = param_i64(params, "bb_period", 20, 5, 150) as usize;
+        let bb_std = param_f64(params, "bb_std", 2.0, 0.5, 5.0);
+        let atr_p = param_i64(params, "atr_period", 14, 5, 60) as usize;
+        let atr_mult = param_f64(params, "atr_stop_mult", 2.5, 0.5, 8.0);
+        let allow_short = params
+            .get("allow_short")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let n = bars.len();
+        let mut weights = vec![0.0f64; n];
+        let warmup = bb_p.max(atr_p) + 2;
+        if n <= warmup {
+            return Ok(weights);
+        }
+
+        let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+        let (upper, middle, lower) = compute_bbands_series(&closes, bb_p, bb_std);
+        let atr = compute_wilder_atr(bars, atr_p);
+
+        let mut pos = 0.0f64;
+        let mut stop_price = 0.0f64;
+        for t in warmup..n {
+            let (Some(pu), Some(cu), Some(cm), Some(pl), Some(cl), Some(cur_atr)) = (
+                upper[t - 1],
+                upper[t],
+                middle[t],
+                lower[t - 1],
+                lower[t],
+                atr[t],
+            ) else {
+                weights[t] = pos;
+                continue;
+            };
+            let pc = closes[t - 1];
+            let c = closes[t];
+            let long_entry = pc <= pu && c > cu;
+            let short_entry = pc >= pl && c < cl;
+
+            if pos > 0.0 {
+                stop_price = stop_price.max(c - atr_mult * cur_atr);
+                if c < cm || c < stop_price {
+                    pos = 0.0;
+                }
+            } else if pos < 0.0 {
+                stop_price = stop_price.min(c + atr_mult * cur_atr);
+                if c > cm || c > stop_price {
+                    pos = 0.0;
+                }
+            }
+
+            if pos == 0.0 {
+                if long_entry {
+                    pos = 1.0;
+                    stop_price = c - atr_mult * cur_atr;
+                } else if allow_short && short_entry {
+                    pos = -1.0;
+                    stop_price = c + atr_mult * cur_atr;
+                }
+            }
+
+            weights[t] = pos;
+        }
+        Ok(weights)
+    }
+}
+
+// =========================================================================
+// Concrete Strategy #6: build-A-bot `rsi_mean_reversion.py`
+// =========================================================================
+
+pub struct RsiMeanReversionStrategy;
+
+impl Strategy for RsiMeanReversionStrategy {
+    fn meta(&self) -> StrategySpecMeta {
+        StrategySpecMeta {
+            id: "rsi_mean_reversion".to_string(),
+            name: "RSI Mean-Reversion (build-A-bot)".to_string(),
+            description: "Port of build-A-bot RSIMeanReversionStrategy: recovery crosses back from oversold/overbought thresholds with mid-RSI and ATR stop exits.".to_string(),
+            scope: StrategyScope::SingleSymbol,
+            reference_blueprint: "src/strategies/concrete_strategies/rsi_mean_reversion.py".to_string(),
+            recommended_vaults: common_single_symbol_vaults(),
+            allow_short: true,
+            max_gross_leverage: 1.0,
+            max_position_weight: 1.0,
+            rebalance_cadence_bars: 1,
+            feature_lookback_bars: 30,
+            max_holding_bars: 15,
+            default_friction: FrictionConfig {
+                slippage_bps: 3.0,
+                commission_bps: 1.0,
+                spread_mult: 1.0,
+                delay_bars: 0,
+            },
+            kill_criteria: KillCriteriaConfig::default(),
+            param_schema: vec![
+                ParamSchema {
+                    key: "rsi_period".to_string(),
+                    label: "RSI Period".to_string(),
+                    description: "Wilder RSI lookback".to_string(),
+                    param_type: ParamType::Int { min: 4, max: 50, step: 1 },
+                    default_value: json!(14),
+                },
+                ParamSchema {
+                    key: "oversold".to_string(),
+                    label: "Oversold Threshold".to_string(),
+                    description: "Long recovery cross boundary".to_string(),
+                    param_type: ParamType::Float { min: 10.0, max: 45.0, step: 1.0 },
+                    default_value: json!(30.0),
+                },
+                ParamSchema {
+                    key: "overbought".to_string(),
+                    label: "Overbought Threshold".to_string(),
+                    description: "Short recovery cross boundary".to_string(),
+                    param_type: ParamType::Float { min: 55.0, max: 90.0, step: 1.0 },
+                    default_value: json!(70.0),
+                },
+                ParamSchema {
+                    key: "atr_period".to_string(),
+                    label: "ATR Period".to_string(),
+                    description: "Wilder ATR lookback for trailing stop".to_string(),
+                    param_type: ParamType::Int { min: 5, max: 50, step: 1 },
+                    default_value: json!(14),
+                },
+                ParamSchema {
+                    key: "atr_stop_mult".to_string(),
+                    label: "ATR Stop Mult".to_string(),
+                    description: "Trailing stop distance in ATR multiples".to_string(),
+                    param_type: ParamType::Float { min: 1.0, max: 6.0, step: 0.25 },
+                    default_value: json!(2.0),
+                },
+                ParamSchema {
+                    key: "allow_short".to_string(),
+                    label: "Allow Short".to_string(),
+                    description: "Enable short mean-reversion entries from overbought".to_string(),
+                    param_type: ParamType::Bool,
+                    default_value: json!(false),
+                },
+            ],
+        }
+    }
+
+    fn generate_panel_weights(&self, panel: &VaultPanel, _params: &Value) -> Result<Vec<Vec<f64>>> {
+        Ok(vec![vec![0.0; panel.symbols.len()]; panel.dates_sec.len()])
+    }
+
+    fn generate_symbol_weights(&self, bars: &[OhlcvBar], params: &Value) -> Result<Vec<f64>> {
+        let rsi_p = param_i64(params, "rsi_period", 14, 3, 60) as usize;
+        let oversold = param_f64(params, "oversold", 30.0, 5.0, 48.0);
+        let overbought = param_f64(params, "overbought", 70.0, 52.0, 95.0).max(oversold + 5.0);
+        let atr_p = param_i64(params, "atr_period", 14, 5, 60) as usize;
+        let atr_mult = param_f64(params, "atr_stop_mult", 2.0, 0.5, 8.0);
+        let allow_short = params
+            .get("allow_short")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let n = bars.len();
+        let mut weights = vec![0.0f64; n];
+        let warmup = rsi_p.max(atr_p) + 2;
+        if n <= warmup {
+            return Ok(weights);
+        }
+
+        let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+        let rsi = compute_wilder_rsi_series(&closes, rsi_p);
+        let atr = compute_wilder_atr(bars, atr_p);
+
+        let mut pos = 0.0f64;
+        let mut stop_price = 0.0f64;
+        for t in warmup..n {
+            let (Some(pr), Some(cr), Some(cur_atr)) = (rsi[t - 1], rsi[t], atr[t]) else {
+                weights[t] = pos;
+                continue;
+            };
+            let c = closes[t];
+            let long_entry = pr <= oversold && cr > oversold;
+            let short_entry = pr >= overbought && cr < overbought;
+
+            if pos > 0.0 {
+                stop_price = stop_price.max(c - atr_mult * cur_atr);
+                if cr >= 50.0 || c < stop_price {
+                    pos = 0.0;
+                }
+            } else if pos < 0.0 {
+                stop_price = stop_price.min(c + atr_mult * cur_atr);
+                if cr <= 50.0 || c > stop_price {
+                    pos = 0.0;
+                }
+            }
+
+            if pos == 0.0 {
+                if long_entry {
+                    pos = 1.0;
+                    stop_price = c - atr_mult * cur_atr;
+                } else if allow_short && short_entry {
+                    pos = -1.0;
+                    stop_price = c + atr_mult * cur_atr;
+                }
+            }
+
+            weights[t] = pos;
+        }
+        Ok(weights)
+    }
+}
+
+// =========================================================================
+// Concrete Strategy #7: build-A-bot `momentum.py` (MACD + Trend EMA)
+// =========================================================================
+
+pub struct MacdEmaMomentumStrategy;
+
+impl Strategy for MacdEmaMomentumStrategy {
+    fn meta(&self) -> StrategySpecMeta {
+        StrategySpecMeta {
+            id: "macd_ema_momentum".to_string(),
+            name: "MACD + Trend EMA Momentum (build-A-bot)".to_string(),
+            description: "Port of build-A-bot MomentumStrategy: MACD signal-line crossover filtered by higher-order 50-EMA trend regime and Wilder ATR trailing stop.".to_string(),
+            scope: StrategyScope::SingleSymbol,
+            reference_blueprint: "src/strategies/concrete_strategies/momentum.py".to_string(),
+            recommended_vaults: common_single_symbol_vaults(),
+            allow_short: true,
+            max_gross_leverage: 1.0,
+            max_position_weight: 1.0,
+            rebalance_cadence_bars: 1,
+            feature_lookback_bars: 65,
+            max_holding_bars: 25,
+            default_friction: FrictionConfig {
+                slippage_bps: 3.0,
+                commission_bps: 1.0,
+                spread_mult: 1.0,
+                delay_bars: 0,
+            },
+            kill_criteria: KillCriteriaConfig::default(),
+            param_schema: vec![
+                ParamSchema {
+                    key: "fast_period".to_string(),
+                    label: "MACD Fast EMA".to_string(),
+                    description: "Fast EMA period for MACD".to_string(),
+                    param_type: ParamType::Int { min: 4, max: 30, step: 1 },
+                    default_value: json!(12),
+                },
+                ParamSchema {
+                    key: "slow_period".to_string(),
+                    label: "MACD Slow EMA".to_string(),
+                    description: "Slow EMA period for MACD".to_string(),
+                    param_type: ParamType::Int { min: 10, max: 60, step: 1 },
+                    default_value: json!(26),
+                },
+                ParamSchema {
+                    key: "signal_period".to_string(),
+                    label: "MACD Signal EMA".to_string(),
+                    description: "Signal line smoothing period".to_string(),
+                    param_type: ParamType::Int { min: 3, max: 25, step: 1 },
+                    default_value: json!(9),
+                },
+                ParamSchema {
+                    key: "trend_ema_period".to_string(),
+                    label: "Trend Filter EMA".to_string(),
+                    description: "Higher-order EMA trend filter".to_string(),
+                    param_type: ParamType::Int { min: 20, max: 200, step: 1 },
+                    default_value: json!(50),
+                },
+                ParamSchema {
+                    key: "atr_stop_mult".to_string(),
+                    label: "ATR Stop Mult".to_string(),
+                    description: "Trailing stop distance in ATR(14) multiples".to_string(),
+                    param_type: ParamType::Float { min: 1.0, max: 6.0, step: 0.25 },
+                    default_value: json!(2.5),
+                },
+                ParamSchema {
+                    key: "allow_short".to_string(),
+                    label: "Allow Short".to_string(),
+                    description: "Enable bearish MACD crossover shorts below trend EMA".to_string(),
+                    param_type: ParamType::Bool,
+                    default_value: json!(false),
+                },
+            ],
+        }
+    }
+
+    fn generate_panel_weights(&self, panel: &VaultPanel, _params: &Value) -> Result<Vec<Vec<f64>>> {
+        Ok(vec![vec![0.0; panel.symbols.len()]; panel.dates_sec.len()])
+    }
+
+    fn generate_symbol_weights(&self, bars: &[OhlcvBar], params: &Value) -> Result<Vec<f64>> {
+        let fast_p = param_i64(params, "fast_period", 12, 3, 50) as usize;
+        let slow_p = (param_i64(params, "slow_period", 26, 8, 100) as usize).max(fast_p + 2);
+        let sig_p = param_i64(params, "signal_period", 9, 2, 40) as usize;
+        let trend_p = param_i64(params, "trend_ema_period", 50, 10, 250) as usize;
+        let atr_mult = param_f64(params, "atr_stop_mult", 2.5, 0.5, 8.0);
+        let allow_short = params
+            .get("allow_short")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let n = bars.len();
+        let mut weights = vec![0.0f64; n];
+        let warmup = (slow_p + sig_p).max(trend_p) + 2;
+        if n <= warmup {
+            return Ok(weights);
+        }
+
+        let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+        let (macd, sig) = compute_macd_series(&closes, fast_p, slow_p, sig_p);
+        let trend_ema = compute_ema_series(&closes, trend_p);
+        let atr = compute_wilder_atr(bars, 14);
+
+        let mut pos = 0.0f64;
+        let mut stop_price = 0.0f64;
+        for t in warmup..n {
+            let (Some(pm), Some(cm), Some(ps), Some(cs), Some(te), Some(cur_atr)) = (
+                macd[t - 1],
+                macd[t],
+                sig[t - 1],
+                sig[t],
+                trend_ema[t],
+                atr[t],
+            ) else {
+                weights[t] = pos;
+                continue;
+            };
+            let c = closes[t];
+            let bull_cross = pm <= ps && cm > cs;
+            let bear_cross = pm >= ps && cm < cs;
+
+            if pos > 0.0 {
+                stop_price = stop_price.max(c - atr_mult * cur_atr);
+                if bear_cross || c < te || c < stop_price {
+                    pos = 0.0;
+                }
+            } else if pos < 0.0 {
+                stop_price = stop_price.min(c + atr_mult * cur_atr);
+                if bull_cross || c > te || c > stop_price {
+                    pos = 0.0;
+                }
+            }
+
+            if pos == 0.0 {
+                if bull_cross && c > te {
+                    pos = 1.0;
+                    stop_price = c - atr_mult * cur_atr;
+                } else if allow_short && bear_cross && c < te {
+                    pos = -1.0;
+                    stop_price = c + atr_mult * cur_atr;
+                }
+            }
+
+            weights[t] = pos;
+        }
+        Ok(weights)
+    }
+}
+
+// =========================================================================
+// Concrete Strategy #8: build-A-bot `regime_router.py` + `behavior_tagger.py`
+// =========================================================================
+
+pub struct NatrPpoRegimeRouterStrategy;
+
+impl Strategy for NatrPpoRegimeRouterStrategy {
+    fn meta(&self) -> StrategySpecMeta {
+        StrategySpecMeta {
+            id: "natr_ppo_regime_router".to_string(),
+            name: "NATR/PPO Causal Regime Router (build-A-bot)".to_string(),
+            description: "Port of build-A-bot RegimeRouterStrategy + behavior_tagger: causal trailing NATR(14) & |PPO(12,26)| percentile ranks routing trend -> Bollinger breakout, calm range -> RSI mean-reversion, and high-vol chop -> cash stand-down.".to_string(),
+            scope: StrategyScope::SingleSymbol,
+            reference_blueprint: "src/strategies/concrete_strategies/regime_router.py + behavior_tagger.py".to_string(),
+            recommended_vaults: common_single_symbol_vaults(),
+            allow_short: true,
+            max_gross_leverage: 1.0,
+            max_position_weight: 1.0,
+            rebalance_cadence_bars: 1,
+            feature_lookback_bars: 150,
+            max_holding_bars: 25,
+            default_friction: FrictionConfig {
+                slippage_bps: 3.0,
+                commission_bps: 1.0,
+                spread_mult: 1.0,
+                delay_bars: 0,
+            },
+            kill_criteria: KillCriteriaConfig::default(),
+            param_schema: vec![
+                ParamSchema {
+                    key: "regime_window".to_string(),
+                    label: "Regime Trailing Window".to_string(),
+                    description: "Trailing bars for causal NATR & |PPO| percentile rank".to_string(),
+                    param_type: ParamType::Int { min: 40, max: 300, step: 5 },
+                    default_value: json!(120),
+                },
+                ParamSchema {
+                    key: "min_samples".to_string(),
+                    label: "Min Warm Samples".to_string(),
+                    description: "Minimum finite bars before exiting cold stand-down".to_string(),
+                    param_type: ParamType::Int { min: 20, max: 120, step: 5 },
+                    default_value: json!(40),
+                },
+                ParamSchema {
+                    key: "bb_period".to_string(),
+                    label: "Trend Breakout BB Period".to_string(),
+                    description: "Bollinger period used during trending regimes".to_string(),
+                    param_type: ParamType::Int { min: 10, max: 60, step: 1 },
+                    default_value: json!(20),
+                },
+                ParamSchema {
+                    key: "rsi_period".to_string(),
+                    label: "Range Reversion RSI Period".to_string(),
+                    description: "Wilder RSI period used during calm range regimes".to_string(),
+                    param_type: ParamType::Int { min: 5, max: 35, step: 1 },
+                    default_value: json!(14),
+                },
+                ParamSchema {
+                    key: "atr_stop_mult".to_string(),
+                    label: "ATR Stop Mult".to_string(),
+                    description: "Trailing stop distance in ATR(14) multiples".to_string(),
+                    param_type: ParamType::Float { min: 1.0, max: 6.0, step: 0.25 },
+                    default_value: json!(2.5),
+                },
+                ParamSchema {
+                    key: "allow_short".to_string(),
+                    label: "Allow Short".to_string(),
+                    description: "Allow routed short entries in addition to longs".to_string(),
+                    param_type: ParamType::Bool,
+                    default_value: json!(false),
+                },
+            ],
+        }
+    }
+
+    fn generate_panel_weights(&self, panel: &VaultPanel, _params: &Value) -> Result<Vec<Vec<f64>>> {
+        Ok(vec![vec![0.0; panel.symbols.len()]; panel.dates_sec.len()])
+    }
+
+    fn generate_symbol_weights(&self, bars: &[OhlcvBar], params: &Value) -> Result<Vec<f64>> {
+        let regime_win = param_i64(params, "regime_window", 120, 30, 400) as usize;
+        let min_samples =
+            (param_i64(params, "min_samples", 40, 15, 200) as usize).min(regime_win);
+        let bb_p = param_i64(params, "bb_period", 20, 5, 100) as usize;
+        let rsi_p = param_i64(params, "rsi_period", 14, 4, 50) as usize;
+        let atr_mult = param_f64(params, "atr_stop_mult", 2.5, 0.5, 8.0);
+        let allow_short = params
+            .get("allow_short")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let n = bars.len();
+        let mut weights = vec![0.0f64; n];
+        let warmup = (regime_win + 14).max(bb_p + 2).max(rsi_p + 2).max(30);
+        if n <= warmup {
+            return Ok(weights);
+        }
+
+        let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+        let atr14 = compute_wilder_atr(bars, 14);
+        let natr14: Vec<Option<f64>> = (0..n)
+            .map(|i| {
+                atr14[i].and_then(|a| {
+                    if closes[i] > 1e-12 {
+                        Some(100.0 * a / closes[i])
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+
+        let sma12 = compute_sma_series(&closes, 12);
+        let sma26 = compute_sma_series(&closes, 26);
+        let abs_ppo: Vec<Option<f64>> = (0..n)
+            .map(|i| match (sma12[i], sma26[i]) {
+                (Some(f), Some(s)) if s.abs() > 1e-12 => Some((100.0 * (f - s) / s).abs()),
+                _ => None,
+            })
+            .collect();
+
+        let (bb_up, bb_mid, bb_lo) = compute_bbands_series(&closes, bb_p, 2.0);
+        let rsi = compute_wilder_rsi_series(&closes, rsi_p);
+
+        const LOW_CUT: f64 = 1.0 / 3.0;
+        const HIGH_CUT: f64 = 2.0 / 3.0;
+
+        let mut pos = 0.0f64;
+        let mut stop_price = 0.0f64;
+        let mut mode: u8 = 0; // 0 = flat, 1 = trend breakout, 2 = range mean-reversion
+
+        for t in warmup..n {
+            let start = t + 1 - regime_win;
+            let vol_rank = trailing_pctile_rank(&natr14[start..=t], min_samples);
+            let trend_rank = trailing_pctile_rank(&abs_ppo[start..=t], min_samples);
+            let Some(cur_atr) = atr14[t] else {
+                weights[t] = 0.0;
+                pos = 0.0;
+                mode = 0;
+                continue;
+            };
+            let (Some(vr), Some(tr)) = (vol_rank, trend_rank) else {
+                // Cold window -> stand down
+                pos = 0.0;
+                mode = 0;
+                weights[t] = 0.0;
+                continue;
+            };
+
+            let is_trend = tr >= HIGH_CUT;
+            let is_calm_range = tr < LOW_CUT && vr < HIGH_CUT;
+            let c = closes[t];
+
+            // Manage active position first
+            if pos > 0.0 {
+                stop_price = stop_price.max(c - atr_mult * cur_atr);
+                let mode_exit = match mode {
+                    1 => bb_mid[t].map(|m| c < m).unwrap_or(false),
+                    2 => rsi[t].map(|r| r >= 50.0).unwrap_or(false),
+                    _ => true,
+                };
+                if mode_exit || c < stop_price || (!is_trend && !is_calm_range) {
+                    pos = 0.0;
+                    mode = 0;
+                }
+            } else if pos < 0.0 {
+                stop_price = stop_price.min(c + atr_mult * cur_atr);
+                let mode_exit = match mode {
+                    1 => bb_mid[t].map(|m| c > m).unwrap_or(false),
+                    2 => rsi[t].map(|r| r <= 50.0).unwrap_or(false),
+                    _ => true,
+                };
+                if mode_exit || c > stop_price || (!is_trend && !is_calm_range) {
+                    pos = 0.0;
+                    mode = 0;
+                }
+            }
+
+            // Route new entries strictly according to causal regime tag
+            if pos == 0.0 {
+                if is_trend {
+                    if let (Some(pu), Some(cu), Some(pl), Some(cl)) =
+                        (bb_up[t - 1], bb_up[t], bb_lo[t - 1], bb_lo[t])
+                    {
+                        let pc = closes[t - 1];
+                        if pc <= pu && c > cu {
+                            pos = 1.0;
+                            mode = 1;
+                            stop_price = c - atr_mult * cur_atr;
+                        } else if allow_short && pc >= pl && c < cl {
+                            pos = -1.0;
+                            mode = 1;
+                            stop_price = c + atr_mult * cur_atr;
+                        }
+                    }
+                } else if is_calm_range {
+                    if let (Some(pr), Some(cr)) = (rsi[t - 1], rsi[t]) {
+                        if pr <= 30.0 && cr > 30.0 {
+                            pos = 1.0;
+                            mode = 2;
+                            stop_price = c - atr_mult * cur_atr;
+                        } else if allow_short && pr >= 70.0 && cr < 70.0 {
+                            pos = -1.0;
+                            mode = 2;
+                            stop_price = c + atr_mult * cur_atr;
+                        }
+                    }
+                }
+                // High-vol chop / mixed -> stand down (pos stays 0.0)
             }
 
             weights[t] = pos;

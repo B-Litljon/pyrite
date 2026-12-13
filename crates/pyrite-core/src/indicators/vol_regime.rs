@@ -9,15 +9,15 @@ use serde_json::{json, Value};
 pub struct VolRegimeIndicator;
 
 impl Indicator for VolRegimeIndicator {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "vol_regime"
     }
 
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "Realized Volatility Regime"
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "Causal short/long annualized realized volatility (%) and stress-regime ratio."
     }
 
@@ -99,8 +99,8 @@ impl Indicator for VolRegimeIndicator {
         let mut long_pts = Vec::with_capacity(n);
         let mut regime_pts = Vec::with_capacity(n);
 
-        for i in 0..n {
-            let t = bars[i].time;
+        for (i, bar) in bars.iter().enumerate().take(n) {
+            let t = bar.time;
             let rv_s = rolling_std(&log_rets, i, short_w).map(|sd| sd * ann_sqrt * 100.0);
             let rv_l = rolling_std(&log_rets, i, long_w).map(|sd| sd * ann_sqrt * 100.0);
 

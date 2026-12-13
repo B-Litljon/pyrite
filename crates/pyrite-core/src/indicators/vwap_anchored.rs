@@ -9,15 +9,15 @@ use serde_json::{json, Value};
 pub struct AnchoredVwapIndicator;
 
 impl Indicator for AnchoredVwapIndicator {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "vwap_anchored"
     }
 
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "Anchored VWAP"
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "Causal Anchored VWAP from a chosen anchor date or bar offset with stdev bands."
     }
 

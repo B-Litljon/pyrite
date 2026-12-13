@@ -9,15 +9,15 @@ use serde_json::{json, Value};
 pub struct AtrBandsIndicator;
 
 impl Indicator for AtrBandsIndicator {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "atr_bands"
     }
 
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "ATR Bands"
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "Causal EMA centerline with Wilder ATR upper and lower volatility envelopes."
     }
 

@@ -1,3 +1,26 @@
+//! IS-clamped Parquet feature export and SHA-256 manifest verification ("Single Feature Truth").
+//!
+//! # Plain-English Role
+//! When an external Python/ML runner or LLM agent trains a model for Pyrite, we never want two
+//! separate codebases computing slightly different RSI/ATR/TA-Lib formulas or accidentally reading
+//! past the in-sample cutoff. This module enforces **Single Feature Truth**: Pyrite exports one
+//! authoritative, strictly IS-blinded Parquet file containing OHLCV bars plus any requested subset
+//! of Pyrite's 167 causal indicators, and seals it with a cryptographic SHA-256 manifest so runners
+//! and Truncated-Prefix Canary probes operate on provably identical, tamper-evident inputs.
+//!
+//! # Exact Mechanism
+//! 1. `export_is_features` queries `VaultEngine::load_bars` with `oos_override = None` (hard IS lock)
+//!    and applies optional sub-IS truncation (`cutoff_date` and/or exact epoch-second `cutoff_sec`)
+//!    used by canary prefix probes.
+//! 2. Requested `IndicatorInstanceRequest` items are evaluated causally on that exact truncated bar
+//!    slice via `IndicatorRegistry::compute_many`, and materialized into deterministic
+//!    `feat__<instance_slug>__<series_label_slug>` Float64 columns (with warm-up / non-finite points
+//!    encoded as Parquet nulls).
+//! 3. After writing `<export_id>.parquet`, `sha256_hex` computes a pure-Rust FIPS 180-4 SHA-256 hex
+//!    digest over the raw file bytes and records it in `<export_id>.manifest.json`.
+//! 4. Before executing an external CLI runner, `verify_export_manifest` re-hashes the Parquet file
+//!    on disk and fails closed if the file is missing or any byte has drifted.
+
 use crate::indicators::{IndicatorInstanceRequest, IndicatorRegistry};
 use crate::vault::{Timeframe, VaultEngine};
 use anyhow::{anyhow, Result};
@@ -8,10 +31,14 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 
+/// Specification for exporting an IS-clamped OHLCV + causal indicator Parquet dataset.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureExportRequest {
+    /// Target vault dataset identifier (e.g. `"multi_asset_etf_daily_20y_v1"`).
     pub vault_id: String,
+    /// Ticker/symbol within `vault_id` to export.
     pub symbol: String,
+    /// Target bar timeframe string (e.g. `"5m"`, `"1h"`, `"1d"`); defaults to `"1d"`.
     #[serde(default = "default_tf")]
     pub timeframe: String,
     /// Optional historical ceiling string (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM[:SS]`, or RFC3339) strictly clamped to `<= vault.is_cutoff`
@@ -28,28 +55,48 @@ pub struct FeatureExportRequest {
     pub export_id_prefix: Option<String>,
 }
 
+/// Default timeframe (`"1d"`) when omitted from a `FeatureExportRequest`.
 fn default_tf() -> String {
     "1d".to_string()
 }
 
+/// Immutable provenance and SHA-256 integrity manifest emitted alongside an exported Parquet bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureExportManifest {
+    /// Unique identifier (`<prefix>_<epoch_ms>`) stem shared by the `.parquet` and `.manifest.json` files.
     pub export_id: String,
+    /// Absolute or resolved filesystem path to the exported `.parquet` file.
     pub parquet_path: String,
+    /// Filesystem path to the serialized `.manifest.json` sidecar file.
     pub manifest_path: String,
+    /// Source vault identifier from which bars were loaded.
     pub vault_id: String,
+    /// Exported symbol ticker.
     pub symbol: String,
+    /// Effective resampled timeframe string (e.g. `"1d"`, `"15m"`).
     pub timeframe: String,
+    /// Vault-level in-sample ceiling date (`<YYYY-MM-DD>`).
     pub vault_is_cutoff: String,
+    /// Formatted timestamp string of the final exported bar (`<= vault_is_cutoff`).
     pub effective_cutoff: String,
+    /// Exact Unix epoch seconds of the final exported bar.
     pub effective_cutoff_sec: i64,
+    /// `true` if a requested `cutoff_date` or `cutoff_sec` exceeded the vault's IS ceiling and was clamped.
     pub truncated_at_is_ceiling: bool,
+    /// Number of chronological bar rows written to the Parquet file.
     pub row_count: usize,
+    /// Ordered list of all OHLCV and `feat__*` column names in the Parquet schema.
     pub columns: Vec<String>,
+    /// Lowercase 64-character hex FIPS 180-4 SHA-256 digest of the on-disk Parquet file bytes.
     pub sha256: String,
+    /// RFC 3339 UTC timestamp recording when the export was generated.
     pub created_at: String,
 }
 
+/// Normalize an arbitrary label into a lowercase ASCII snake_case identifier suitable for Parquet columns and filenames.
+///
+/// Consecutive non-alphanumeric characters collapse into a single `_`, leading/trailing underscores
+/// are stripped, and degenerate symbol-only inputs fall back to `"col"`.
 pub fn slugify(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_us = false;
@@ -100,6 +147,8 @@ pub fn export_is_features(
         None, // HARD IS BLINDING: OOS is never exported here
     )?;
 
+    // Apply exact second-granularity truncation when requested (critical for intraday canary prefix probes
+    // where multiple bars share the same calendar date).
     let mut truncated_at_is = bar_res.truncated_at_is_ceiling;
     if let Some(req_sec) = req.cutoff_sec {
         if req_sec > bar_res.is_cutoff_sec {
@@ -157,6 +206,8 @@ pub fn export_is_features(
     .map(String::from)
     .collect();
 
+    // Namespace every computed series as `feat__<instance>__<series>` and append `_{idx}` on collisions
+    // (e.g. multi-output indicators with duplicate cleaned labels) so Polars DataFrame construction never fails.
     for out in &ind_outputs {
         let inst_slug = slugify(&out.instance_id);
         for (idx, ser) in out.series.iter().enumerate() {
@@ -166,6 +217,7 @@ pub fn export_is_features(
                 cname = format!("feat__{inst_slug}__{lbl_slug}_{idx}");
                 used_names.insert(cname.clone());
             }
+            // Encode lookback warm-up `None`s and any NaN/Inf values cleanly as Parquet nulls.
             let vals: Vec<Option<f64>> = (0..n)
                 .map(|i| ser.points.get(i).and_then(|p| p.value).filter(|v| v.is_finite()))
                 .collect();
@@ -192,6 +244,7 @@ pub fn export_is_features(
         ParquetWriter::new(&mut f).finish(&mut df)?;
     }
 
+    // Hash the exact serialized Parquet bytes after closing the file handle.
     let raw_bytes = std::fs::read(&parquet_path)?;
     let sha256 = sha256_hex(&raw_bytes);
 
@@ -241,6 +294,7 @@ pub fn verify_export_manifest(manifest: &FeatureExportManifest) -> Result<()> {
 
 /// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero external crate overhead).
 pub fn sha256_hex(data: &[u8]) -> String {
+    // First 32 bits of the fractional parts of the cube roots of the first 64 primes.
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -251,11 +305,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
+    // Initial hash values: fractional parts of the square roots of the first 8 primes.
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
 
+    // Merkle–Damgård padding: append a single `1` bit (`0x80`), pad with zero bytes to 56 mod 64,
+    // then append the 64-bit big-endian message bit length.
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut msg = data.to_vec();
     msg.push(0x80);
@@ -264,6 +321,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
+    // Process each 512-bit (64-byte) block through the 64-round message schedule & compression loop.
     let (chunks, _) = msg.as_chunks::<64>();
     for chunk in chunks {
         let mut w = [0u32; 64];

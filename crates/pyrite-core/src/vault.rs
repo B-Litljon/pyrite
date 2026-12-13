@@ -1,3 +1,29 @@
+//! Blinded multi-asset vault discovery, lazy Polars OHLCV resampling, and `T x N` panel assembly.
+//!
+//! # Plain-English Role
+//! `vault` is the single data-ingestion gateway between raw Parquet/CSV datasets on disk and
+//! Pyrite's charting, feature-export, and falsification engines. It discovers sealed multi-tier
+//! research vaults (macro ETFs, crypto perpetuals, G10 FX, volatility, equities) as well as raw
+//! 5-minute intraday bundles and standalone files, normalizes heterogeneous timestamp/OHLCV schemas
+//! into UTC, and guarantees that in-sample (IS) ceilings are enforced *before* any timeframe
+//! resampling or cross-sectional matrix construction can touch future bars.
+//!
+//! # Exact Mechanism
+//! 1. **Discovery (`VaultEngine::discover` / `VaultEngine::from_single_file`)**: Scans `vault_root`
+//!    and `bab_root` for directories containing `vault_manifest.json` + `is_data.parquet`, plus
+//!    optional `bab_root/data/raw/dt_*_5min.parquet` bundles. Unsealed intraday and single-file
+//!    sources automatically place their IS cutoff at the 70% chronological timestamp quantile.
+//! 2. **Single-Symbol Queries (`VaultEngine::load_bars`)**: Validates tier permissions via
+//!    `blinding::validate_tier_access`, casts date/datetime/string/epoch columns to UTC milliseconds
+//!    (`_ts_dt` / `_ts_ms`), clamps IS queries via `enforce_is_ceiling_lazy` *prior* to Polars
+//!    `group_by_dynamic` left-closed/left-labeled OHLCV upsampling, and deduplicates per-second
+//!    records into `OhlcvBar` vectors.
+//! 3. **Cross-Sectional Panels (`VaultEngine::load_panel_is`)**: Reads strictly IS rows
+//!    (`_ts_ms <= is_cutoff_ms`), trims any `extra_purge` tail dates required by long-horizon
+//!    strategies, pivots long `(timestamp, symbol)` records into dense `T x N` matrices (`VaultPanel`)
+//!    with optional `sector`, `VIX`, `IS_PERP`, and `FUNDING_7D_ANN` covariates, and infers
+//!    `periods_per_year` (`252.0` trading days, `365.0` for 24/7 crypto, or scaled intraday frequency).
+
 use crate::blinding::{
     enforce_is_ceiling_lazy, format_ms_utc_date, validate_tier_access, OosOverride, VaultTier,
 };
@@ -9,25 +35,34 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+/// Canonical bar aggregation timeframe supported by Pyrite's charting and resampling pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Timeframe {
+    /// 5-minute intraday bars (`"5m"`).
     #[serde(rename = "5m")]
     M5,
+    /// 15-minute intraday bars (`"15m"`).
     #[serde(rename = "15m")]
     M15,
+    /// 1-hour intraday bars (`"1h"`).
     #[serde(rename = "1h")]
     H1,
+    /// 4-hour intraday bars (`"4h"`).
     #[serde(rename = "4h")]
     H4,
+    /// Daily bars (`"1d"`).
     #[serde(rename = "1d")]
     D1,
+    /// Weekly bars (`"1w"`).
     #[serde(rename = "1w")]
     W1,
+    /// Monthly calendar bars (`"1mo"`).
     #[serde(rename = "1mo")]
     Mo1,
 }
 
 impl Timeframe {
+    /// Return the canonical short string label (`"5m"`, `"15m"`, `"1h"`, `"4h"`, `"1d"`, `"1w"`, `"1mo"`).
     pub fn as_str(&self) -> &'static str {
         match self {
             Timeframe::M5 => "5m",
@@ -40,6 +75,7 @@ impl Timeframe {
         }
     }
 
+    /// Parse a case-insensitive timeframe alias (e.g. `"15m"`, `"M15"`, `"60m"`, `"daily"`, `"1mo"`).
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "5m" | "m5" => Ok(Timeframe::M5),
@@ -53,6 +89,7 @@ impl Timeframe {
         }
     }
 
+    /// Return the Polars `Duration::parse`-compatible window string for `group_by_dynamic`.
     pub fn duration_str(&self) -> &'static str {
         match self {
             Timeframe::M5 => "5m",
@@ -65,6 +102,7 @@ impl Timeframe {
         }
     }
 
+    /// Return approximate bar width in seconds for monotonic coarseness comparisons (`eff_tf >= native`).
     pub fn approx_secs(&self) -> i64 {
         match self {
             Timeframe::M5 => 300,
@@ -77,6 +115,7 @@ impl Timeframe {
         }
     }
 
+    /// List all timeframes at or coarser than `native` (since bars can only be upsampled, never downsampled).
     pub fn supported_from(native: Timeframe) -> Vec<Timeframe> {
         let all = [
             Timeframe::M5,
@@ -93,102 +132,170 @@ impl Timeframe {
     }
 }
 
+/// Normalized single-instrument OHLCV bar in UTC epoch seconds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OhlcvBar {
+    /// Bar timestamp in UTC Unix epoch seconds (left edge of the bar window).
     pub time: i64,
+    /// Human-readable UTC timestamp (`<YYYY-MM-DD>` for daily+, `<YYYY-MM-DD HH:MM>` for intraday).
     pub date_str: String,
+    /// Opening price of the bar.
     pub open: f64,
+    /// Highest traded price during the bar.
     pub high: f64,
+    /// Lowest traded price during the bar.
     pub low: f64,
+    /// Closing price of the bar.
     pub close: f64,
+    /// Traded volume during the bar (`0.0` for datasets without volume, such as spot FX).
     pub volume: f64,
 }
 
+/// On-disk JSON manifest (`vault_manifest.json`) describing a sealed multi-tier research vault.
 #[derive(Debug, Clone, Deserialize)]
 pub struct VaultManifest {
+    /// Globally unique dataset identifier (e.g. `"multi_asset_etf_daily_20y_v1"`).
     pub dataset_id: String,
+    /// Expected symbol count recorded when the vault was sealed.
     #[serde(default)]
     pub n_symbols: usize,
+    /// Number of boundary bars purged between IS and OOS partitions to prevent label overlap leakage.
     #[serde(default)]
     pub purge_bars: usize,
+    /// Additional post-purge embargo bars reserved after fold/tier splits.
     #[serde(default)]
     pub embargo_bars: usize,
+    /// Preferred timestamp column name in the Parquet schema (defaults to `"date"`).
     #[serde(default = "default_time_col")]
     pub time_col: String,
+    /// Preferred instrument ticker column name in the Parquet schema (defaults to `"symbol"`).
     #[serde(default = "default_symbol_col")]
     pub symbol_col: String,
 }
 
+/// Default manifest timestamp column name (`"date"`).
 fn default_time_col() -> String {
     "date".to_string()
 }
 
+/// Default manifest ticker column name (`"symbol"`).
 fn default_symbol_col() -> String {
     "symbol".to_string()
 }
 
+/// Public summary metadata for a discovered vault, safe to expose without touching OOS partitions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultMetadata {
+    /// Unique vault identifier used across API endpoints, strategy recommendations, and manifests.
     pub dataset_id: String,
+    /// Storage backing kind (`"sealed_vault"`, `"intraday_parquet"`, `"parquet"`, or `"csv"`).
     pub source_kind: String,
+    /// Total number of distinct symbols discovered in the IS partition.
     pub n_symbols: usize,
+    /// Sorted list of distinct ticker symbols available in the vault.
     pub symbols: Vec<String>,
+    /// Optional mapping from symbol ticker to sector/asset-class group label.
     pub symbol_sectors: BTreeMap<String, String>,
+    /// First in-sample date (`<YYYY-MM-DD>`).
     pub is_start: String,
+    /// Final in-sample ceiling date (`<YYYY-MM-DD>`).
     pub is_cutoff: String,
+    /// Final in-sample ceiling timestamp in UTC Unix epoch seconds.
     pub is_cutoff_sec: i64,
+    /// Total row count across all symbols in the IS partition.
     pub is_rows: usize,
+    /// Number of unique timestamps in the IS partition.
     pub is_unique_dates: usize,
+    /// Default purge buffer (in bars) configured for the vault.
     pub purge_bars: usize,
+    /// Default embargo buffer (in bars) configured for the vault.
     pub embargo_bars: usize,
+    /// Finest native bar resolution stored on disk (`M5` for intraday bundle, `D1` for daily vaults).
     pub native_timeframe: Timeframe,
+    /// Valid target timeframes (`>= native_timeframe`) available via dynamic resampling.
     pub supported_timeframes: Vec<Timeframe>,
+    /// Auxiliary non-OHLCV columns present in `is_data.parquet` (e.g. `"VIX"`, `"IS_PERP"`, `"FUNDING_7D_ANN"`).
     pub extra_columns: Vec<String>,
 }
 
+/// Blinded OHLCV bar query payload returned by `VaultEngine::load_bars`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BarQueryResult {
+    /// Source vault identifier.
     pub vault_id: String,
+    /// Queried ticker symbol.
     pub symbol: String,
+    /// Effective timeframe of the returned `bars` (clamped to `>= native_timeframe`).
     pub timeframe: Timeframe,
+    /// Data tier read (`Is`, or an audited `Oos1` / `Oos2`).
     pub tier: VaultTier,
+    /// Vault's in-sample cutoff date (`<YYYY-MM-DD>`).
     pub is_cutoff: String,
+    /// Vault's in-sample cutoff in UTC Unix epoch seconds.
     pub is_cutoff_sec: i64,
+    /// `true` if `tier == VaultTier::Is` and the caller's `end_date` was clipped at the IS ceiling.
     pub truncated_at_is_ceiling: bool,
+    /// Chronologically sorted, finite, per-second deduplicated OHLCV bars.
     pub bars: Vec<OhlcvBar>,
 }
 
+/// Dense `T x N` cross-sectional in-sample panel matrix consumed by multi-asset portfolio strategies.
+///
+/// Every `Vec<Vec<_>>` field is indexed `[t][j]` where `t in 0..dates_sec.len()` is the chronological
+/// bar index and `j in 0..symbols.len()` is the sorted symbol index.
 #[derive(Debug, Clone)]
 pub struct VaultPanel {
+    /// Source vault identifier.
     pub dataset_id: String,
+    /// Length-`T` sorted UTC timestamps in Unix epoch seconds.
     pub dates_sec: Vec<i64>,
+    /// Length-`T` `<YYYY-MM-DD>` date labels aligned with `dates_sec`.
     pub date_labels: Vec<String>,
+    /// Length-`N` sorted symbol tickers defining the column axis.
     pub symbols: Vec<String>,
+    /// `T x N` availability mask (`true` when symbol `j` has an observation at date `t`).
     pub present: Vec<Vec<bool>>,
+    /// `T x N` sector/group string per `(date, symbol)`.
     pub sectors: Vec<Vec<String>>,
+    /// `T x N` opening prices (`NaN` where `!present[t][j]`).
     pub open: Vec<Vec<f64>>,
+    /// `T x N` high prices (`NaN` where `!present[t][j]`).
     pub high: Vec<Vec<f64>>,
+    /// `T x N` low prices (`NaN` where `!present[t][j]`).
     pub low: Vec<Vec<f64>>,
+    /// `T x N` closing prices (`NaN` where `!present[t][j]`).
     pub close: Vec<Vec<f64>>,
+    /// `T x N` volumes (`0.0` where missing).
     pub volume: Vec<Vec<f64>>,
+    /// Length-`T` cross-sectional mean VIX level per date (`NaN` if the vault has no `VIX` column).
     pub vix: Vec<f64>,
+    /// Length-`N` indicator flag (`1.0` for perpetual futures legs, `0.0` for spot instruments).
     pub is_perp: Vec<f64>,
+    /// `T x N` trailing 7-day annualized perpetual funding rate (`0.0` for non-crypto vaults).
     pub funding_7d_ann: Vec<Vec<f64>>,
+    /// Vault IS cutoff date string (`<YYYY-MM-DD>`).
     pub is_cutoff: String,
+    /// Vault default purge bar count.
     pub purge_bars: usize,
+    /// Vault default embargo bar count.
     pub embargo_bars: usize,
+    /// Empirically inferred observation frequency per year (`252.0`, `365.0`, or intraday multiple).
     pub periods_per_year: f64,
 }
 
+/// Internal physical storage descriptor for a registered vault entry.
 #[derive(Debug, Clone)]
 enum VaultSource {
+    /// Sealed directory containing `vault_manifest.json`, `is_data.parquet`, and optional `oos_*.parquet`.
     SealedDir {
         dir: PathBuf,
         manifest: VaultManifest,
     },
+    /// Map of `symbol -> dt_<symbol>_5min.parquet` files discovered in `bab_root/data/raw`.
     IntradayRawFiles {
         files: BTreeMap<String, PathBuf>,
     },
+    /// Standalone CSV or Parquet dataset registered via `VaultEngine::from_single_file`.
     SingleFile {
         path: PathBuf,
         is_csv: bool,
@@ -197,6 +304,7 @@ enum VaultSource {
     },
 }
 
+/// Internal catalog record pairing public metadata, physical storage location, and exact IS cutoff in ms.
 #[derive(Debug, Clone)]
 struct VaultEntry {
     meta: VaultMetadata,
@@ -204,6 +312,7 @@ struct VaultEntry {
     is_cutoff_ms: i64,
 }
 
+/// Blinded multi-vault data engine managing dataset discovery, OOS audit gating, and lazy Polars queries.
 #[derive(Debug, Clone)]
 pub struct VaultEngine {
     entries: BTreeMap<String, VaultEntry>,
@@ -211,6 +320,10 @@ pub struct VaultEngine {
 }
 
 impl VaultEngine {
+    /// Discover all sealed vaults under `config.vault_root` / `config.bab_root` plus optional 5m intraday raw files.
+    ///
+    /// `vault_root` is scanned before `bab_root`, and `or_insert` preserves the first discovered entry per
+    /// `dataset_id` so dedicated sealed vault mounts always take priority over repo-local copies.
     pub fn discover(config: &PyriteConfig) -> Result<Self> {
         let mut entries = BTreeMap::new();
         let mut scan_roots: Vec<PathBuf> = Vec::new();
@@ -267,6 +380,7 @@ impl VaultEngine {
         })
     }
 
+    /// Build a single-vault `VaultEngine` backed by one standalone CSV or Parquet file (70% IS / 30% OOS split).
     pub fn from_single_file(
         dataset_id: &str,
         path: PathBuf,
@@ -282,6 +396,7 @@ impl VaultEngine {
         })
     }
 
+    /// Return metadata for all discovered vaults, ordered with primary flagship vaults first.
     pub fn list_vaults(&self) -> Vec<VaultMetadata> {
         let mut out: Vec<VaultMetadata> = self.entries.values().map(|e| e.meta.clone()).collect();
         // Put multi_asset_etf_daily_20y_v1 first as default hero vault if present
@@ -302,10 +417,15 @@ impl VaultEngine {
         out
     }
 
+    /// Look up cached `VaultMetadata` for `vault_id`, returning `None` if unknown.
     pub fn get_metadata(&self, vault_id: &str) -> Option<&VaultMetadata> {
         self.entries.get(vault_id).map(|e| &e.meta)
     }
 
+    /// Load OHLCV bars for a single `(vault_id, symbol)` pair with hard IS ceiling enforcement and optional upsampling.
+    ///
+    /// Pass `oos_override = None` for all normal IS research, charting, feature export, and falsification runs.
+    /// Any request for `Oos1` / `Oos2` is gated and logged by `validate_tier_access` before opening the tier file.
     pub fn load_bars(
         &self,
         vault_id: &str,
@@ -330,6 +450,7 @@ impl VaultEngine {
             &self.audit_log_path,
         )?;
 
+        // Clamp requested resolutions finer than the dataset's native bar granularity up to `native_timeframe`.
         let eff_tf = if timeframe.approx_secs() < entry.meta.native_timeframe.approx_secs() {
             entry.meta.native_timeframe
         } else {
@@ -429,6 +550,9 @@ impl VaultEngine {
 
         lf = lf.sort(["_ts_dt"], SortMultipleOptions::default());
 
+        // Upsample to `eff_tf` using left-closed, left-labeled buckets (`[t, t + period)`) so a bar
+        // stamped at timestamp `t` never claims a label earlier than its constituent observations,
+        // while IS clamping above already stripped every tick past `is_cutoff_ms`.
         let df = if eff_tf.approx_secs() > entry.meta.native_timeframe.approx_secs() {
             lf.group_by_dynamic(
                 col("_ts_dt"),
@@ -479,6 +603,11 @@ impl VaultEngine {
         })
     }
 
+    /// Load a strictly in-sample `T x N` cross-sectional `VaultPanel` for multi-asset portfolio simulation.
+    ///
+    /// Never opens `oos_1.parquet` or `oos_2.parquet`. If `extra_purge > 0` (when a strategy's maximum
+    /// holding period plus execution delay exceeds the vault's built-in `purge_bars`), the final
+    /// `extra_purge` IS dates are trimmed so forward holding windows cannot bleed across the IS boundary.
     pub fn load_panel_is(&self, vault_id: &str, extra_purge: usize) -> Result<VaultPanel> {
         let entry = self
             .entries
@@ -627,6 +756,7 @@ impl VaultEngine {
     }
 }
 
+/// Open a Polars `LazyFrame` scanner over a UTF-8 Parquet file path without reading data eagerly.
 fn scan_parquet_lazy(path: &Path) -> Result<LazyFrame> {
     let p_str = path
         .to_str()
@@ -637,6 +767,7 @@ fn scan_parquet_lazy(path: &Path) -> Result<LazyFrame> {
     )?)
 }
 
+/// Open a Polars `LazyFrame` scanner over a UTF-8 CSV file path without reading data eagerly.
 fn scan_csv_lazy(path: &Path) -> Result<LazyFrame> {
     let p_str = path
         .to_str()
@@ -644,6 +775,7 @@ fn scan_csv_lazy(path: &Path) -> Result<LazyFrame> {
     Ok(LazyCsvReader::new(PlRefPath::new(p_str)).finish()?)
 }
 
+/// Resolve the timestamp column name in `schema`, preferring `preferred` before common fallbacks.
 fn detect_time_col(schema: &Schema, preferred: &str) -> Result<String> {
     if schema.contains(preferred) {
         return Ok(preferred.to_string());
@@ -658,6 +790,7 @@ fn detect_time_col(schema: &Schema, preferred: &str) -> Result<String> {
     ))
 }
 
+/// Build a Polars expression casting a `Date`, `Datetime`, `String`, or `Int64` time column to UTC millisecond `Datetime`.
 fn time_to_dt_ms_expr(time_col: &str, dtype: &DataType) -> Result<Expr> {
     match dtype {
         DataType::Date => Ok(col(time_col).cast(DataType::Datetime(TimeUnit::Milliseconds, None))),
@@ -672,6 +805,7 @@ fn time_to_dt_ms_expr(time_col: &str, dtype: &DataType) -> Result<Expr> {
     }
 }
 
+/// Project a raw `LazyFrame` onto canonical Float64 `open`/`high`/`low`/`close`/`volume` columns plus `_ts_dt` and `_ts_ms`.
 fn normalize_ohlcv_lazy(
     lf: LazyFrame,
     time_col: &str,
@@ -697,6 +831,7 @@ fn normalize_ohlcv_lazy(
         .with_columns([col("_ts_dt").cast(DataType::Int64).alias("_ts_ms")]))
 }
 
+/// Convert a collected OHLCV `DataFrame` into finite, strictly increasing per-second `OhlcvBar` records.
 fn dataframe_to_ohlcv_bars(df: &DataFrame, is_intraday: bool) -> Result<Vec<OhlcvBar>> {
     let ts_col = df.column("_ts_ms")?.i64()?;
     let o_col = df.column("open")?.f64()?;
@@ -722,6 +857,7 @@ fn dataframe_to_ohlcv_bars(df: &DataFrame, is_intraday: bool) -> Result<Vec<Ohlc
             continue;
         }
         let sec = ms / 1000;
+        // Deduplicate sub-second or duplicate-timestamp rows so Lightweight Charts receives strictly monotonic `time`.
         if last_sec == Some(sec) {
             continue;
         }
@@ -750,6 +886,7 @@ fn dataframe_to_ohlcv_bars(df: &DataFrame, is_intraday: bool) -> Result<Vec<Ohlc
     Ok(bars)
 }
 
+/// Inspect `vault_manifest.json` and `is_data.parquet` (never touching `oos_*.parquet`) to register a sealed vault.
 fn load_sealed_vault_entry(dir: &Path) -> Result<VaultEntry> {
     let manifest_path = dir.join("vault_manifest.json");
     let raw = std::fs::read_to_string(&manifest_path)
@@ -878,6 +1015,7 @@ fn load_sealed_vault_entry(dir: &Path) -> Result<VaultEntry> {
     })
 }
 
+/// Discover `dt_<SYMBOL>_5min.parquet` files in `raw_dir` and synthesize an intraday vault with a 70% IS cutoff.
 fn load_intraday_5m_entry(raw_dir: &Path) -> Result<VaultEntry> {
     let mut files = BTreeMap::new();
     for entry in std::fs::read_dir(raw_dir)? {
@@ -915,6 +1053,7 @@ fn load_intraday_5m_entry(raw_dir: &Path) -> Result<VaultEntry> {
         return Err(anyhow!("Too few intraday bars"));
     }
     let min_ms = ts_ca.get(0).unwrap();
+    // Reserve the final 30% of intraday timestamps as an automatic OOS holdout ceiling.
     let cut_idx = ((n as f64) * 0.70).floor() as usize;
     let is_cutoff_ms = ts_ca.get(cut_idx.min(n - 1)).unwrap();
 
@@ -949,6 +1088,7 @@ fn load_intraday_5m_entry(raw_dir: &Path) -> Result<VaultEntry> {
     })
 }
 
+/// Inspect a standalone CSV or Parquet file and wrap it as a `VaultEntry` with a 70% chronological IS ceiling.
 fn load_single_file_entry(dataset_id: &str, path: PathBuf, is_csv: bool) -> Result<VaultEntry> {
     let mut lf = if is_csv {
         scan_csv_lazy(&path)?
@@ -975,6 +1115,7 @@ fn load_single_file_entry(dataset_id: &str, path: PathBuf, is_csv: bool) -> Resu
     let ts_ca = ts_df.column("_ts_ms")?.i64()?;
     let n = ts_ca.len();
     let min_ms = ts_ca.get(0).ok_or_else(|| anyhow!("Empty file"))?;
+    // Place the IS cutoff at the 70th percentile of unique sorted timestamps so single-file tests stay blinded.
     let cut_idx = ((n as f64) * 0.70).floor() as usize;
     let is_cutoff_ms = ts_ca.get(cut_idx.min(n - 1)).unwrap();
 
@@ -1024,6 +1165,7 @@ fn load_single_file_entry(dataset_id: &str, path: PathBuf, is_csv: bool) -> Resu
     })
 }
 
+/// Pivot a long IS-filtered Polars `DataFrame` into dense `T x N` cross-sectional `VaultPanel` matrices.
 fn build_panel_from_df(
     df: &DataFrame,
     sym_col: &str,
@@ -1060,6 +1202,7 @@ fn build_panel_from_df(
     sym_set.sort();
     sym_set.dedup();
 
+    // Trim trailing IS dates when a strategy's `(max_holding_bars + delay_bars)` exceeds the vault's default purge buffer.
     if extra_purge > 0 {
         if date_set.len() <= extra_purge + 10 {
             return Err(anyhow!(
@@ -1101,12 +1244,14 @@ fn build_panel_from_df(
             continue;
         };
         let sec_t = ms / 1000;
+        // Rows falling inside any truncated `extra_purge` tail are absent from `date_idx` and dropped here.
         let Some(&ti) = date_idx.get(&sec_t) else {
             continue;
         };
         let Some(&si) = sym_idx.get(sym) else {
             continue;
         };
+        // Keep the first observation if duplicate `(timestamp, symbol)` rows exist.
         if present[ti][si] {
             continue;
         }
@@ -1151,6 +1296,7 @@ fn build_panel_from_df(
         }
     }
 
+    // Collapse per-row VIX values into a single date-level macro series across active symbols.
     let vix: Vec<f64> = (0..t_len)
         .map(|t| {
             if vix_cnt[t] > 0 {
@@ -1194,6 +1340,11 @@ fn build_panel_from_df(
     })
 }
 
+/// Empirically infer the annualization factor (`periods_per_year`) from sorted bar timestamps in seconds.
+///
+/// - Intraday series (median bar spacing `< 20h`) scale `252.0 * (86400.0 / median_sec)`.
+/// - Daily series with `>= 20%` weekend (Saturday/Sunday) observations return `365.0` (24/7 crypto).
+/// - Standard weekday market calendars return `252.0`.
 pub fn infer_periods_per_year(dates_sec: &[i64]) -> f64 {
     if dates_sec.len() < 2 {
         return 252.0;
@@ -1212,6 +1363,7 @@ pub fn infer_periods_per_year(dates_sec: &[i64]) -> f64 {
         return (252.0 * (86400.0 / med_sec) * 1e6).round() / 1e6;
     }
 
+    // Distinguish 7-day-a-week crypto calendars (`365.0`) from 5-day equity/FX calendars (`252.0`).
     if dates_sec.len() >= 14 {
         let med_days = pos_deltas[pos_deltas.len() / 2] / 86400;
         let weekend_cnt = dates_sec
@@ -1230,6 +1382,7 @@ pub fn infer_periods_per_year(dates_sec: &[i64]) -> f64 {
     252.0
 }
 
+/// Parse a date/timestamp string (`<YYYY-MM-DD>`, `<YYYY-MM-DD HH:MM[:SS]>`, or RFC 3339) into the inclusive start of that period in UTC epoch milliseconds.
 pub fn parse_date_to_ms_start(s: &str) -> Option<i64> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -1254,6 +1407,10 @@ pub fn parse_date_to_ms_start(s: &str) -> Option<i64> {
     None
 }
 
+/// Parse a date/timestamp string (`<YYYY-MM-DD>`, `<YYYY-MM-DD HH:MM[:SS]>`, or RFC 3339) into the inclusive end of that period in UTC epoch milliseconds.
+///
+/// Minute-precision inputs expand to `:59.999` (`+59_999` ms) and date-only inputs expand to
+/// `23:59:59.999` UTC so `end_date = "2022-12-30"` includes every intraday bar on that calendar date.
 pub fn parse_date_to_ms_end(s: &str) -> Option<i64> {
     let trimmed = s.trim();
     if trimmed.is_empty() {

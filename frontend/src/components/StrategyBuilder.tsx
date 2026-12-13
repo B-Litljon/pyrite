@@ -1,3 +1,24 @@
+/**
+ * Visual zero-recompile causal DSL strategy builder (`Builder` sub-tab).
+ *
+ * Plain English:
+ * Allows researchers to assemble custom indicator-and-price trading strategies
+ * directly in the UI—picking any indicator from the Rust/TA-Lib/Lab catalog,
+ * assigning it a short alias (like `ema_fast`), composing entry/exit boolean
+ * crossover or threshold rules, setting ATR stop-loss/take-profit multipliers
+ * and slippage, saving to SQLite, and running full walk-forward kill-gate audits
+ * without writing or recompiling Rust code.
+ *
+ * Mechanism:
+ * Edits an in-memory `DslStrategySpec` AST initialized from a built-in preset
+ * (via `structuredClone` to isolate edits) or `emptySpec()`. Clicking `Save`
+ * persists the spec via `POST /api/custom-strategies`; clicking `Save & Run`
+ * posts the AST to `POST /api/custom-strategies/run`, where the Rust causal DSL
+ * evaluator computes each bound indicator's `[series_index]` output curve,
+ * requires `ALL` (`&&`) entry rules on bar `t` for causal execution on `t + 1`,
+ * exits when `ANY` (`||`) exit rule or ATR/time stop triggers, and scores the
+ * resulting equity curve through the identical kill-gate scorecard pipeline.
+ */
 import React, { useMemo, useState } from "react";
 import { Plus, Trash2, Play, Save, Sparkles, Search } from "lucide-react";
 import type {
@@ -10,19 +31,33 @@ import type {
   IndicatorCatalogEntry,
 } from "../types";
 
+/**
+ * Props passed from `FalsificationPanel` to `StrategyBuilder`.
+ */
 interface StrategyBuilderProps {
+  /** Active blinded vault ID where the DSL strategy will be tested. */
   vaultId: string;
+  /** Active ticker symbol displayed on the `Save & Run` button. */
   symbol: string;
+  /** Active Polars resampling interval (`"5m"` .. `"1mo"`). */
   timeframe: string;
+  /** Complete Rust / TA-Lib / Lab indicator catalog available for alias bindings. */
   indicatorCatalog: IndicatorCatalogEntry[];
+  /** Custom DSL strategies previously saved to SQLite (`GET /api/custom-strategies`). */
   savedStrategies: CustomStrategyRecord[];
+  /** Built-in starter DSL strategy templates supplied by the Rust backend. */
   presets: DslStrategySpec[];
+  /** `true` while a falsification run is executing on the backend. */
   loading: boolean;
+  /** Persists the current `DslStrategySpec` to SQLite without running a backtest. */
   onSaveSpec: (spec: DslStrategySpec) => Promise<void>;
+  /** Deletes a saved custom DSL strategy from SQLite by ID. */
   onDeleteSpec: (id: string) => Promise<void>;
+  /** Runs (and optionally saves) the `DslStrategySpec` through Rust's kill-gate engine. */
   onRunSpec: (spec: DslStrategySpec, save: boolean) => Promise<void>;
 }
 
+/** Relational and causal crossover operators supported by the Rust DSL rule evaluator. */
 const COMPARATORS: { value: DslComparator; label: string }[] = [
   { value: "crosses_above", label: "crosses above" },
   { value: "crosses_below", label: "crosses below" },
@@ -32,6 +67,7 @@ const COMPARATORS: { value: DslComparator; label: string }[] = [
   { value: "lte", label: "<=" },
 ];
 
+/** Raw OHLCV bar fields selectable when an operand uses `kind: "price"`. */
 const PRICE_FIELDS: Array<"close" | "open" | "high" | "low" | "volume"> = [
   "close",
   "open",
@@ -40,6 +76,10 @@ const PRICE_FIELDS: Array<"close" | "open" | "high" | "low" | "volume"> = [
   "volume",
 ];
 
+/**
+ * Generates a clean starter `DslStrategySpec` pre-populated with a classic
+ * 12/26 EMA crossover template, 2.5x ATR protective stop, and realistic friction.
+ */
 function emptySpec(): DslStrategySpec {
   return {
     id: `custom_strat_${Date.now().toString().slice(-5)}`,
@@ -86,6 +126,9 @@ function emptySpec(): DslStrategySpec {
   };
 }
 
+/**
+ * Interactive AST editor for authoring, saving, and falsifying custom DSL strategies.
+ */
 export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
   vaultId,
   symbol,
@@ -98,14 +141,18 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
   onDeleteSpec,
   onRunSpec,
 }) => {
+  // Deep-clone the initial preset so edits never mutate parent catalog props in place
   const [spec, setSpec] = useState<DslStrategySpec>(() =>
     presets[0] ? structuredClone(presets[0]) : emptySpec(),
   );
+  // Indicator search filter, pending catalog ID, and pending alias input for new bindings
   const [indSearch, setIndSearch] = useState("");
   const [newIndId, setNewIndId] = useState("talib_ema");
   const [newAlias, setNewAlias] = useState("ind_1");
+  // Transient confirmation banner shown after explicitly clicking "Save"
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
 
+  // Filter full indicator catalog by ID, display name, or category for the binding picker
   const filteredInds = useMemo(() => {
     const q = indSearch.trim().toLowerCase();
     if (!q) return indicatorCatalog;
@@ -117,15 +164,21 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
     );
   }, [indicatorCatalog, indSearch]);
 
+  // Fallback to first matching catalog entry whenever search narrows out `newIndId`
   const effectiveNewIndId = filteredInds.some((c) => c.id === newIndId)
     ? newIndId
     : filteredInds[0]?.id || "";
 
+  // Extract list of bound indicator aliases available to rule operand dropdowns
   const aliasOptions = useMemo(
     () => spec.indicators.map((i) => i.alias),
     [spec.indicators],
   );
 
+  /**
+   * Binds a new indicator from the catalog into `spec.indicators` under a sanitized,
+   * collision-free identifier alias initialized with its schema default parameters.
+   */
   const handleAddIndicator = () => {
     const entry = indicatorCatalog.find((c) => c.id === effectiveNewIndId);
     if (!entry) return;
@@ -150,6 +203,9 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
     setNewAlias(`ind_${spec.indicators.length + 2}`);
   };
 
+  /**
+   * Removes an indicator binding from `spec.indicators` by its alias.
+   */
   const handleRemoveIndicator = (alias: string) => {
     setSpec((prev) => ({
       ...prev,
@@ -157,6 +213,9 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
     }));
   };
 
+  /**
+   * Updates a numeric hyperparameter on a bound `DslIndicatorDef` identified by `alias`.
+   */
   const handleUpdateIndParam = (
     alias: string,
     key: string,
@@ -172,6 +231,10 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
     }));
   };
 
+  /**
+   * Selects which output curve index (`0`, `1`, `2`, ...) to read from multi-series
+   * indicators such as Bollinger Bands or MACD.
+   */
   const handleUpdateIndSeriesIdx = (alias: string, seriesIdx: number) => {
     setSpec((prev) => ({
       ...prev,
@@ -181,6 +244,10 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
     }));
   };
 
+  /**
+   * Renders a two-part operand editor allowing either side of a rule condition
+   * to switch between a bound indicator alias, an OHLCV price field, or a constant.
+   */
   const renderOperandEditor = (
     op: DslOperand,
     onChange: (next: DslOperand) => void,
@@ -267,6 +334,10 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
     );
   };
 
+  /**
+   * Renders an editable list of `DslCondition` predicates for one of the four
+   * signal buckets (`entry_long`, `exit_long`, `entry_short`, `exit_short`).
+   */
   const renderRuleList = (
     title: string,
     field: "entry_long" | "exit_long" | "entry_short" | "exit_short",

@@ -1,3 +1,19 @@
+//! Causal short-vs-long annualized realized volatility (%) and stress-regime spread indicator.
+//!
+//! # Plain-English Role
+//! Strategies that behave well in calm markets often blow up during volatility expansions (and vice
+//! versa). `vol_regime` compares trailing short-horizon realized volatility against a long-horizon
+//! baseline so researchers and DSL gating rules can detect calm (`RV_short < RV_long`), elevated
+//! (`1.0 <= ratio < stress_ratio`), and high-stress (`ratio >= stress_ratio`) market states causally.
+//!
+//! # Exact Mechanism
+//! 1. Computes close-to-close log returns `ln(close_i / close_{i-1})` (with index `0` marked `NaN`).
+//! 2. At each bar `i`, computes Bessel-corrected (`cnt - 1`) sample standard deviations over trailing
+//!    windows `short_window` and `long_window`, annualizing both to percentages via `sqrt(ann_factor) * 100.0`.
+//! 3. Emits three `SubPane` traces: `RV Spread (S-L)` (a 3-color histogram colored emerald below `1.0x`,
+//!    amber between `1.0x` and `stress_ratio`, and red at or above `stress_ratio`), `RV <short> (%)`,
+//!    and `RV <long> (%)`.
+
 use super::{
     param_f64, param_i64, Indicator, IndicatorOutput, IndicatorPlacement, IndicatorPoint,
     IndicatorSeries, ParamSchema, ParamType, SeriesStyle,
@@ -6,6 +22,7 @@ use crate::vault::OhlcvBar;
 use anyhow::Result;
 use serde_json::{json, Value};
 
+/// Sub-pane volatility regime indicator tracking short/long annualized realized volatility and their spread.
 pub struct VolRegimeIndicator;
 
 impl Indicator for VolRegimeIndicator {
@@ -101,6 +118,7 @@ impl Indicator for VolRegimeIndicator {
 
         for (i, bar) in bars.iter().enumerate().take(n) {
             let t = bar.time;
+            // Annualize per-bar standard deviation into percentage points (`sigma_bar * sqrt(ann) * 100`).
             let rv_s = rolling_std(&log_rets, i, short_w).map(|sd| sd * ann_sqrt * 100.0);
             let rv_l = rolling_std(&log_rets, i, long_w).map(|sd| sd * ann_sqrt * 100.0);
 
@@ -115,6 +133,7 @@ impl Indicator for VolRegimeIndicator {
                 color: None,
             });
 
+            // Color-code the `(RV_short - RV_long)` spread bar by the multiplicative `RV_short / RV_long` stress ratio.
             let (reg_val, reg_col) = match (rv_s, rv_l) {
                 (Some(s), Some(l)) if l > 1e-6 => {
                     let ratio = s / l;
@@ -177,6 +196,7 @@ impl Indicator for VolRegimeIndicator {
     }
 }
 
+/// Compute Bessel-corrected (`cnt - 1`) sample standard deviation over finite values in `vals[end_idx + 1 - win ..= end_idx]`.
 fn rolling_std(vals: &[f64], end_idx: usize, win: usize) -> Option<f64> {
     if end_idx + 1 < win {
         return None;

@@ -1,3 +1,26 @@
+/**
+ * Root workbench shell and state coordinator for the Pyrite Strategy Falsification Lab.
+ *
+ * Plain English:
+ * Connects every panel of the Pyrite UI into a single three-column research
+ * workspace: the top bar (blinded vault, symbol, Polars timeframe resampler,
+ * and hard In-Sample cutoff shield), the causal WebSocket replay transport bar,
+ * the left drawing tool rail, the center multi-pane chart canvas, and the
+ * right-hand tabbed drawer for statistical strategy falsification and stacked
+ * technical indicators.
+ *
+ * Mechanism:
+ * - Hydrates all catalogs (vaults, Rust/TA-Lib indicators, native strategies,
+ *   custom SQLite DSL strategies, legacy artifacts, hypotheses, MCP metadata)
+ *   and the last saved SQLite workspace layout in parallel on mount.
+ * - Debounces SQLite layout persistence (`350ms`) and Rust indicator computation
+ *   (`90ms`) while gating layout writes behind `layoutHydratedRef` so initial
+ *   empty state never overwrites the user's saved session.
+ * - Manages the `/api/ws/replay` WebSocket connection when Causal Replay is
+ *   toggled on: switches `ChartCanvas` from full IS `bars`/`indicatorOutputs`
+ *   to streamed `replayBars`/`replayIndicators` so zero future candles exist
+ *   in browser memory beyond the replay cursor.
+ */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Shield, Layers, FlaskConical } from "lucide-react";
 import { api, replayWsUrl } from "./api";
@@ -27,9 +50,15 @@ import type {
   VaultMetadata,
 } from "./types";
 
+/** Ordered Polars resampling intervals displayed in the top timeframe button group. */
 const ALL_TIMEFRAMES: Timeframe[] = ["5m", "15m", "1h", "4h", "1d", "1w", "1mo"];
 
+/**
+ * Top-level Pyrite application component managing workspace scope, indicator
+ * stacking, SQLite persistence, falsification execution, and WebSocket replay.
+ */
 export const App: React.FC = () => {
+  // Backend catalogs & server metadata loaded during bootstrap
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [vaults, setVaults] = useState<VaultMetadata[]>([]);
   const [indicatorCatalog, setIndicatorCatalog] = useState<IndicatorCatalogEntry[]>([]);
@@ -41,28 +70,32 @@ export const App: React.FC = () => {
   const [artifacts, setArtifacts] = useState<ArtifactCatalogEntry[]>([]);
   const [recentRuns, setRecentRuns] = useState<StrategyRunSummary[]>([]);
 
+  // Active data scope: blinded vault, ticker symbol (+ search filter), and bar timeframe
   const [vaultId, setVaultId] = useState<string>("");
   const [symbol, setSymbol] = useState<string>("");
   const [symbolFilter, setSymbolFilter] = useState<string>("");
   const [timeframe, setTimeframe] = useState<Timeframe>("1d");
 
+  // Full In-Sample OHLCV bars and computed Rust/TA-Lib indicator series
   const [bars, setBars] = useState<OhlcvBar[]>([]);
   const [isCutoff, setIsCutoff] = useState<string>("");
   const [activeIndicators, setActiveIndicators] = useState<ActiveIndicatorConfig[]>([]);
   const [indicatorOutputs, setIndicatorOutputs] = useState<IndicatorOutput[]>([]);
 
+  // SQLite-persisted chart drawings and active vector tool selection
   const [drawings, setDrawings] = useState<DrawingRecord[]>([]);
   const [activeTool, setActiveTool] = useState<DrawingToolType>("cursor");
   const [drawColor, setDrawColor] = useState<string>("#f59e0b");
   const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
 
+  // Right-hand drawer tab and active falsification run / scorecard overlay state
   const [drawerTab, setDrawerTab] = useState<"falsification" | "indicators">("falsification");
   const [falsification, setFalsification] = useState<FalsificationResultView | null>(null);
   const [falsLoading, setFalsLoading] = useState(false);
   const [falsError, setFalsError] = useState<string | null>(null);
   const [globalError, setGlobalError] = useState<string | null>(null);
 
-  // Replay state
+  // Causal WebSocket replay state (streams bars 1-by-1 from Rust with zero future leakage)
   const [replayActive, setReplayActive] = useState(false);
   const [replayConnected, setReplayConnected] = useState(false);
   const [replayPlaying, setReplayPlaying] = useState(false);
@@ -72,13 +105,16 @@ export const App: React.FC = () => {
   const [replayBars, setReplayBars] = useState<OhlcvBar[]>([]);
   const [replayIndicators, setReplayIndicators] = useState<IndicatorOutput[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
+  // Guards the debounced layout-save effect so pre-hydration defaults never clobber SQLite
   const layoutHydratedRef = useRef(false);
 
+  // Lookup descriptor for the currently selected blinded vault
   const currentVault = useMemo(
     () => vaults.find((v) => v.dataset_id === vaultId) || null,
     [vaults, vaultId],
   );
 
+  // Case-insensitive symbol list filtered by ticker or GICS/asset sector name
   const filteredSymbols = useMemo(() => {
     if (!currentVault) return [];
     const q = symbolFilter.trim().toLowerCase();
@@ -89,11 +125,12 @@ export const App: React.FC = () => {
     });
   }, [currentVault, symbolFilter]);
 
-  // Bootstrap metadata & saved layout
+  // Bootstrap metadata & saved layout concurrently on initial mount (`[]`)
   useEffect(() => {
     let alive = true;
     (async () => {
       try {
+        // Optional endpoints (.catch) degrade gracefully so core charting still boots
         const [h, vList, indCat, stratCat, artList, savedLayout, customData, mcp, hyps] =
           await Promise.all([
             api.health(),
@@ -162,6 +199,7 @@ export const App: React.FC = () => {
           }
           setActiveIndicators(initStack);
         }
+        // Mark hydration complete so subsequent user changes persist to SQLite
         layoutHydratedRef.current = true;
       } catch (e) {
         if (alive) setGlobalError(e instanceof Error ? e.message : String(e));
@@ -270,6 +308,8 @@ export const App: React.FC = () => {
 
     ws.onopen = () => {
       setReplayConnected(true);
+      // Seed the causal replay cursor ~20% into the IS history (clamped 20..120 bars)
+      // so lookback indicators have immediate warmup context on initial render.
       ws.send(
         JSON.stringify({
           type: "init",
@@ -292,6 +332,7 @@ export const App: React.FC = () => {
       try {
         const msg = JSON.parse(ev.data) as ReplayServerMsg;
         if (msg.type === "snapshot") {
+          // Full prefix snapshot (bars 0..=cursor) sent on init, seek, or indicator update
           setReplayBars(msg.bars);
           setReplayIndicators(msg.indicators);
           setReplayCursor(msg.cursor);
@@ -300,6 +341,7 @@ export const App: React.FC = () => {
           setReplaySpeed(msg.speed);
           setIsCutoff(msg.is_cutoff);
         } else if (msg.type === "bar_tick") {
+          // Single newly revealed causal bar + incremental indicator tail points
           setReplayBars((prev) => [...prev, msg.bar]);
           setReplayIndicators((prev) => {
             if (prev.length === 0) return msg.indicators;
@@ -366,12 +408,21 @@ export const App: React.FC = () => {
     );
   }, [activeIndicators, replayActive]);
 
+  /**
+   * Sends a JSON control command (`play`, `pause`, `step`, `set_speed`,
+   * `seek_date`, `seek_index`) over the active causal replay WebSocket.
+   */
   const sendReplayCmd = useCallback((cmd: Record<string, unknown>) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify(cmd));
     }
   }, []);
 
+  /**
+   * Switches the active blinded vault, exits any running replay session, resets
+   * the symbol filter, selects the vault's first symbol, and falls back to the
+   * vault's `native_timeframe` if the previous timeframe is unsupported.
+   */
   const handleVaultChange = (newVaultId: string) => {
     setReplayActive(false);
     setVaultId(newVaultId);
@@ -386,6 +437,10 @@ export const App: React.FC = () => {
     }
   };
 
+  /**
+   * Optimistically appends a newly drawn vector annotation to local state and
+   * persists it asynchronously to SQLite via `POST /api/drawings`.
+   */
   const handleCreateDrawing = (drawing: DrawingRecord) => {
     setDrawings((prev) => [...prev, drawing]);
     api.upsertDrawing(drawing).catch((e) => {
@@ -393,6 +448,10 @@ export const App: React.FC = () => {
     });
   };
 
+  /**
+   * Removes the currently selected drawing from local state and deletes its
+   * record from SQLite (`DELETE /api/drawings/:id`).
+   */
   const handleDeleteSelectedDrawing = () => {
     if (!selectedDrawingId) return;
     const target = selectedDrawingId;
@@ -401,12 +460,20 @@ export const App: React.FC = () => {
     api.deleteDrawing(target).catch(() => {});
   };
 
+  /**
+   * Clears all drawings for the current `(vaultId, symbol, timeframe)` scope
+   * both locally and in SQLite.
+   */
   const handleClearDrawings = () => {
     setDrawings([]);
     setSelectedDrawingId(null);
     api.clearDrawings(vaultId, symbol, timeframe).catch(() => {});
   };
 
+  /**
+   * Stacks a new indicator instance onto the workspace initialized with its
+   * catalog default parameters and a unique timestamp-suffixed `instance_id`.
+   */
   const handleAddIndicator = (entry: IndicatorCatalogEntry) => {
     const defaults: Record<string, unknown> = {};
     for (const ps of entry.param_schema) defaults[ps.key] = ps.default_value;
@@ -419,6 +486,10 @@ export const App: React.FC = () => {
     setActiveIndicators((prev) => [...prev, inst]);
   };
 
+  /**
+   * Updates a single hyperparameter on an active indicator instance, triggering
+   * a debounced Rust recomputation (or live WebSocket `update_indicators` push).
+   */
   const handleUpdateIndicatorParam = (
     instanceId: string,
     key: string,
@@ -433,6 +504,9 @@ export const App: React.FC = () => {
     );
   };
 
+  /**
+   * Toggles visibility of a stacked indicator without discarding its tuned parameters.
+   */
   const handleToggleIndicatorVisible = (instanceId: string) => {
     setActiveIndicators((prev) =>
       prev.map((i) =>
@@ -441,10 +515,18 @@ export const App: React.FC = () => {
     );
   };
 
+  /**
+   * Permanently removes a stacked indicator instance from the active workspace.
+   */
   const handleRemoveIndicator = (instanceId: string) => {
     setActiveIndicators((prev) => prev.filter((i) => i.instance_id !== instanceId));
   };
 
+  /**
+   * Runs a compiled pure-Rust strategy against the active `(vaultId, symbol, timeframe)`
+   * In-Sample series, plots the resulting scorecard/overlays, and refreshes both
+   * recent SQLite runs and hypothesis trial-budget counters.
+   */
   const handleRunStrategy = async (payload: {
     strategy_id: string;
     params: Record<string, unknown>;
@@ -472,6 +554,10 @@ export const App: React.FC = () => {
     }
   };
 
+  /**
+   * Pre-registers a new economic hypothesis with a trial budget cap in SQLite
+   * scoped to the active `(vaultId, symbol, timeframe)`.
+   */
   const handleOpenHypothesis = async (payload: {
     title: string;
     thesis: string;
@@ -492,6 +578,11 @@ export const App: React.FC = () => {
     }
   };
 
+  /**
+   * Loads a read-only legacy `build-A-bot` artifact from `experiments/`, switches
+   * the chart scope to match the artifact's vault and symbol when available, and
+   * overlays its equity curve, trade markers, and scorecard.
+   */
   const handleLoadArtifact = async (artifactId: string) => {
     setFalsLoading(true);
     setFalsError(null);
@@ -514,6 +605,11 @@ export const App: React.FC = () => {
     }
   };
 
+  /**
+   * Re-fetches strategies, hypotheses, custom DSL definitions, recent runs, and
+   * chart drawings from SQLite—used after DSL mutations, pinned drop notes, or
+   * external LLM agent actions submitted through Pyrite's MCP server.
+   */
   const refreshStrategiesAndExternal = useCallback(() => {
     api.strategyCatalog().then(setStrategies).catch(() => {});
     api.listHypotheses().then(setHypotheses).catch(() => {});
@@ -532,6 +628,9 @@ export const App: React.FC = () => {
     }
   }, [vaultId, symbol, timeframe]);
 
+  /**
+   * Persists a custom `DslStrategySpec` from `StrategyBuilder` into SQLite.
+   */
   const handleSaveCustomStrategy = async (spec: DslStrategySpec) => {
     setFalsError(null);
     try {
@@ -542,6 +641,9 @@ export const App: React.FC = () => {
     }
   };
 
+  /**
+   * Deletes a saved custom DSL strategy from SQLite and refreshes the builder list.
+   */
   const handleDeleteCustomStrategy = async (id: string) => {
     setFalsError(null);
     try {
@@ -552,6 +654,10 @@ export const App: React.FC = () => {
     }
   };
 
+  /**
+   * Runs a custom `DslStrategySpec` through the Rust causal DSL backtester and
+   * 4-fold walk-forward kill-gate engine, optionally saving it to SQLite first.
+   */
   const handleRunCustomStrategy = async (spec: DslStrategySpec, save: boolean) => {
     setFalsLoading(true);
     setFalsError(null);
@@ -573,6 +679,10 @@ export const App: React.FC = () => {
     }
   };
 
+  /**
+   * Reloads a cached native, DSL, or MCP-submitted external ML run from SQLite
+   * by `runId` and aligns the active chart vault/symbol to the stored experiment.
+   */
   const handleLoadStoredRun = async (runId: string) => {
     setFalsLoading(true);
     setFalsError(null);
@@ -593,6 +703,7 @@ export const App: React.FC = () => {
     }
   };
 
+  // Switch data sources routed to ChartCanvas based on whether Causal WS Replay is active
   const displayBars = replayActive ? replayBars : bars;
   const displayIndicators = replayActive ? replayIndicators : indicatorOutputs;
   const currentReplayDate =

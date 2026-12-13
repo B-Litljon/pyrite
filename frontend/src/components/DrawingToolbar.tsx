@@ -1,3 +1,19 @@
+/**
+ * Left-rail vector drawing and chart annotation toolbar.
+ *
+ * Plain English:
+ * Gives the researcher one-click access to cursor/pan mode, six technical
+ * drawing tools (trendline, horizontal price level, zone rectangle, Fibonacci
+ * retracement, price/bar ruler, and text note), a six-color palette, and
+ * buttons to delete the selected annotation or clear the active chart's drawings.
+ *
+ * Mechanism:
+ * Operates as a controlled React component owned by `App`. Selecting a non-cursor
+ * tool activates pointer capture on `ChartCanvas`'s SVG overlay; completed shapes
+ * are persisted to the Rust backend's SQLite `drawings` table (`POST /api/drawings`)
+ * scoped to `(vault_id, symbol, timeframe)`, while trash/clear actions invoke
+ * `DELETE /api/drawings/:id` and `DELETE /api/drawings?vault_id=...`.
+ */
 import React from "react";
 import {
   MousePointer2,
@@ -12,17 +28,29 @@ import {
 } from "lucide-react";
 import type { DrawingToolType } from "../types";
 
+/**
+ * Props controlling the active vector tool, color swatch, and SQLite deletion callbacks.
+ */
 interface DrawingToolbarProps {
+  /** Currently active pointer or drawing tool (`"cursor"` allows chart panning/selection). */
   activeTool: DrawingToolType;
+  /** Switches the active drawing tool (pressing `Escape` in `App` resets to `"cursor"`). */
   onSelectTool: (tool: DrawingToolType) => void;
+  /** Active hex stroke/fill color assigned to newly drawn shapes. */
   drawColor: string;
+  /** Updates the active drawing hex color. */
   onChangeColor: (color: string) => void;
+  /** ID of the currently selected SVG drawing on `ChartCanvas`, or `null` if none. */
   selectedDrawingId: string | null;
+  /** Deletes `selectedDrawingId` from local state and SQLite. */
   onDeleteSelected: () => void;
+  /** Total count of persisted drawings on the current `(vault, symbol, timeframe)` chart. */
   drawingCount: number;
+  /** Clears all drawings for the current `(vault, symbol, timeframe)` scope from SQLite. */
   onClearAll: () => void;
 }
 
+/** Ordered catalog of drawing tools, tooltip instructions, and Lucide icons. */
 const TOOLS: {
   id: DrawingToolType;
   label: string;
@@ -37,8 +65,12 @@ const TOOLS: {
   { id: "note", label: "Text Note (1 click)", icon: StickyNote },
 ];
 
+/** High-contrast dark-theme hex color swatches available for chart annotations. */
 const COLORS = ["#f59e0b", "#38bdf8", "#10b981", "#ef4444", "#c084fc", "#f8fafc"];
 
+/**
+ * Vertical left-hand toolbar rendering drawing mode buttons, color swatches, and delete actions.
+ */
 export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
   activeTool,
   onSelectTool,
@@ -51,6 +83,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
 }) => {
   return (
     <aside className="drawing-toolbar" aria-label="Drawing Tools">
+      {/* Drawing tool selector buttons */}
       {TOOLS.map((t) => {
         const Icon = t.icon;
         return (
@@ -68,6 +101,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
 
       <div className="tool-divider" />
 
+      {/* 2x3 accent color picker grid */}
       <div
         style={{
           display: "grid",
@@ -98,6 +132,7 @@ export const DrawingToolbar: React.FC<DrawingToolbarProps> = ({
 
       <div className="tool-divider" />
 
+      {/* Delete selected shape or clear all drawings for the current chart scope */}
       <button
         type="button"
         className="tool-btn"

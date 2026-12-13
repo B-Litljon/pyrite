@@ -1,9 +1,41 @@
 #![allow(clippy::excessive_precision)]
+//! Multiple-testing and backtest-overfitting statistics (DSR, HLZ haircut, CSCV PBO, and regime concentration).
+//!
+//! # Plain-English Role
+//! Run enough strategy variations or parameter sweeps on finite market history and you are virtually
+//! guaranteed to find a 1.5+ Sharpe ratio by pure chance. This module implements the peer-reviewed
+//! statistical corrections from Bailey, Borwein, López de Prado, and Harvey-Liu-Zhu that penalize a
+//! backtest for how many trials were searched, how fat-tailed or skewed its returns are, whether an
+//! in-sample winner degrades across combinatorial time-block splits, and whether all profits came from
+//! a single lucky calendar era.
+//!
+//! # Exact Mechanism
+//! 1. **Self-Contained `f64` Normal Distribution (`norm_pdf`, `erf_f64`, `norm_cdf`, `norm_ppf`)**:
+//!    Cody (1969) rational `erf`/`erfc` approximations plus Acklam's inverse normal approximation
+//!    refined with two third-order Halley steps (`< 1.5e-15` relative error), ensuring bit-level
+//!    parity with `scipy.stats.norm` in `build-A-bot` without linking external C math libraries.
+//! 2. **Deflated Sharpe Ratio (`expected_max_sharpe`, `effective_var_sr`, `deflated_sharpe_ratio`)**:
+//!    Uses Extreme Value Theory (Euler-Mascheroni Gumbel asymptotic maximum) to estimate the expected
+//!    maximum Sharpe ratio `SR_0` among `N` independent selection trials of variance `Var[SR]`, scales
+//!    by Mertens' non-normal standard error `sqrt((1 - skew * SR + ((kurt - 1)/4) * SR^2) / (T - 1))`,
+//!    and returns `Phi(z) in [0, 1]` (Pyrite's DSR kill gate requires `DSR >= 0.95`).
+//! 3. **CSCV Probability of Backtest Overfitting (`cscv_pbo`, `compute_matrix_pbo`)**:
+//!    Splits `T` aligned log-return observations across `M` candidate variants (augmented with `-R`
+//!    symmetric negatives when `symmetric_negatives == true`) into `S = 8` (`T >= 32`) or `S = 4`
+//!    chronological blocks, evaluates every `C(S, S/2)` (`70` for `S = 8`) balanced train/test split,
+//!    picks each training split's top Sharpe column `n*`, maps its OOS relative rank `omega` to logit
+//!    `lambda = ln(omega / (1 - omega))`, and returns `P(lambda < 0)` (gate requires `PBO <= 0.25`).
+//! 4. **Calendar Regime Concentration (`array_split_ranges`, `calendar_regime_concentration`)**:
+//!    Splits returns into `n_blocks` equal eras and computes `max_b(max(0, sum_{t in b} r_t)) / sum_b(max(0, sum_{t in b} r_t))`
+//!    so strategies earning `> 60%` of positive gains in a single regime block are falsified.
+
 use std::f64::consts::{E, FRAC_1_SQRT_2, PI};
 
 // Kept identical to build-A-bot Python reference constant for bit-level DSR parity.
+/// Euler–Mascheroni constant `gamma` (`~0.5772156649`) weighting the Gumbel expected-maximum Sharpe quantile in `expected_max_sharpe`.
 #[allow(clippy::approx_constant)]
 pub const EULER_MASCHERONI: f64 = 0.5772156649015329;
+/// Minimum selection-trial count (`5`) required before `effective_var_sr` trusts empirical cross-trial Sharpe variance above the theoretical i.i.d. null `1 / (T - 1)`.
 pub const MIN_TRIALS_FOR_EMPIRICAL_VAR: usize = 5;
 
 /// Standard normal probability density function phi(x).
@@ -25,6 +57,7 @@ pub fn erf_f64(x: f64) -> f64 {
     if ax < 1e-15 {
         return x * (2.0 / PI.sqrt());
     }
+    // Beyond `|x| > 6`, `erfc(|x|) < 2.2e-17` underflows below `f64` unit roundoff relative to `1.0`.
     if ax > 6.0 {
         return sign;
     }
@@ -84,6 +117,8 @@ pub fn erf_f64(x: f64) -> f64 {
             xden = (xden + D[i]) * ax;
         }
         let r = (xnum + C[7]) / (xden + D[7]);
+        // Cody's exponent-splitting trick: quantize `ysq` to 1/16th steps so `ysq * ysq` is exact in IEEE-754 binary,
+        // avoiding catastrophic precision loss when evaluating `exp(-ax^2) = exp(-ysq^2) * exp(-(ax - ysq)(ax + ysq))`.
         let ysq = (ax * 16.0).floor() / 16.0;
         let del = (ax - ysq) * (ax + ysq);
         (-ysq * ysq).exp() * (-del).exp() * r
@@ -188,7 +223,7 @@ pub fn norm_ppf(p: f64) -> f64 {
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     };
 
-    // Halley refinement for < 1e-15 accuracy
+    // Halley refinement for < 1e-15 accuracy (using `phi'(x) / phi(x) = -x`).
     for _ in 0..2 {
         let err = norm_cdf(x) - p;
         let pdf = norm_pdf(x);
@@ -200,6 +235,8 @@ pub fn norm_ppf(p: f64) -> f64 {
     x
 }
 
+/// Expected maximum per-observation Sharpe ratio `E[max SR]` across `n_trials` zero-mean trials with variance `var_sr` (Bailey & López de Prado 2014, Eq. 6).
+///
 /// Exact match to `build-A-bot/src/lab/stats.py:expected_max_sharpe`.
 pub fn expected_max_sharpe(n_trials: usize, var_sr: f64) -> f64 {
     if n_trials <= 1 {
@@ -212,6 +249,9 @@ pub fn expected_max_sharpe(n_trials: usize, var_sr: f64) -> f64 {
     sd * ((1.0 - EULER_MASCHERONI) * inv_n + EULER_MASCHERONI * inv_ne)
 }
 
+/// Compute Bailey & López de Prado's Deflated Sharpe Ratio (`DSR in [0, 1]`), adjusting for `n_trials` selection bias, skewness, and Pearson kurtosis.
+///
+/// Note: `sr_hat` is the **per-observation** (unannualized) Sharpe ratio and `kurt` is Pearson kurtosis (`3.0` for Gaussian returns).
 /// Exact match to `build-A-bot/src/lab/stats.py:deflated_sharpe_ratio`.
 pub fn deflated_sharpe_ratio(
     sr_hat: f64,
@@ -229,11 +269,16 @@ pub fn deflated_sharpe_ratio(
     }
     let v_sr = var_sr.unwrap_or(1.0 / (n_obs as f64));
     let sr0 = expected_max_sharpe(n_trials, v_sr);
+    // Mertens (2002) non-Normality variance multiplier: negative skew and fat tails (`kurt > 3`) inflate Sharpe estimation error.
     let corr = (1.0 - skew * sr_hat + ((kurt - 1.0) / 4.0) * sr_hat * sr_hat).max(1e-12);
     let z = (sr_hat - sr0) * ((n_obs as f64 - 1.0).sqrt()) / corr.sqrt();
     norm_cdf(z)
 }
 
+/// Compute `(empirical_var, theoretical_null_var, effective_var_sr)` across historical per-observation trial Sharpe ratios `srs`.
+///
+/// Floors `effective_var_sr` at the theoretical i.i.d. null variance `1 / (n_obs - 1)` so tightly clustered
+/// parameter tweaks cannot artificially shrink `E[max SR_0]` toward zero.
 /// Exact match to `build-A-bot/src/lab/ledger.py:_effective_var_sr`.
 pub fn effective_var_sr(srs: &[f64], n_obs: usize) -> (Option<f64>, f64, f64) {
     let theoretical_null_var = 1.0 / ((n_obs.max(2) - 1) as f64);
@@ -253,6 +298,8 @@ pub fn effective_var_sr(srs: &[f64], n_obs: usize) -> (Option<f64>, f64, f64) {
     (empirical_var, theoretical_null_var, var_eff)
 }
 
+/// Compute the Harvey, Liu & Zhu (2016) multiple-testing Bonferroni-style per-observation Sharpe haircut at `p = 1 / (2 * N)`.
+///
 /// Exact match to `build-A-bot/src/lab/stats.py:hlz_haircut_sharpe`.
 pub fn hlz_haircut_sharpe(
     sr_hat: f64,
@@ -271,6 +318,8 @@ pub fn hlz_haircut_sharpe(
     sr_hat - z * se
 }
 
+/// Compute `(mean, std_ddof1, biased_skew, biased_pearson_kurtosis)` on a single return slice.
+///
 /// Biased sample skewness and Pearson kurtosis (Normal = 3.0), matching
 /// `scipy.stats.skew(arr, bias=True)` and `scipy.stats.kurtosis(arr, fisher=False, bias=True)`.
 pub fn sample_moments_biased(arr: &[f64]) -> (f64, f64, f64, f64) {
@@ -307,6 +356,7 @@ pub fn sample_moments_biased(arr: &[f64]) -> (f64, f64, f64, f64) {
     )
 }
 
+/// Compute per-observation sample Sharpe ratio `mean / std_ddof1` over finite elements of `vals` (returning `NaN` if degenerate).
 fn plain_sharpe(vals: &[f64]) -> f64 {
     let mut sum = 0.0;
     let mut cnt = 0usize;
@@ -334,6 +384,7 @@ fn plain_sharpe(vals: &[f64]) -> f64 {
     mean / sd
 }
 
+/// Assign 1-based ascending fractional mid-ranks for ties, matching `scipy.stats.rankdata(..., method="average")`.
 fn rankdata_average_ascending(vals: &[f64]) -> Vec<f64> {
     let n = vals.len();
     let mut idx: Vec<usize> = (0..n).collect();
@@ -355,6 +406,7 @@ fn rankdata_average_ascending(vals: &[f64]) -> Vec<f64> {
     ranks
 }
 
+/// Enumerate all `C(n, k)` lexicographically sorted index combinations from `0..n` (e.g. `C(8, 4) = 70` CSCV splits).
 fn combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
     let mut out = Vec::new();
     let mut cur = Vec::with_capacity(k);
@@ -376,6 +428,8 @@ fn combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
     out
 }
 
+/// Compute Combinatorially Symmetric Cross-Validation Probability of Backtest Overfitting (`PBO in [0, 1]`) across `s_blocks` even partitions.
+///
 /// Exact port of `build-A-bot/src/lab/stats.py:cscv_pbo`.
 /// `columns` is a slice of N strategies, each having T daily log-returns.
 pub fn cscv_pbo(columns: &[Vec<f64>], s_blocks: usize) -> f64 {
@@ -456,6 +510,8 @@ pub fn cscv_pbo(columns: &[Vec<f64>], s_blocks: usize) -> f64 {
             .iter()
             .map(|&v| if v.is_finite() { v } else { f64::NEG_INFINITY })
             .collect();
+        // Map the IS winner `n_star`'s OOS rank onto `(0, 1)` via `rank / (N + 1)` and take the logit `lambda`.
+        // `lambda < 0` means the IS champion ranked below the median strategy out-of-sample on this split.
         let ranks = rankdata_average_ascending(&finite_test);
         let omega = (ranks[n_star] / ((n_strats as f64) + 1.0)).clamp(1e-10, 1.0 - 1e-10);
         let lam = (omega / (1.0 - omega)).ln().clamp(-10.0, 10.0);
@@ -469,6 +525,8 @@ pub fn cscv_pbo(columns: &[Vec<f64>], s_blocks: usize) -> f64 {
     (neg_count as f64) / (lambdas.len() as f64)
 }
 
+/// Align variable-length strategy log-return vectors to their common tail, optionally append negated `-R` mirror columns, and run 8-block (or 4-block) CSCV PBO.
+///
 /// Exact port of `build-A-bot/src/lab/falsification.py:_compute_matrix_pbo`.
 pub fn compute_matrix_pbo(arrays: &[Vec<f64>], symmetric_negatives: bool) -> f64 {
     let min_t = arrays.iter().map(|a| a.len()).min().unwrap_or(0);
@@ -479,6 +537,8 @@ pub fn compute_matrix_pbo(arrays: &[Vec<f64>], symmetric_negatives: bool) -> f64
         .iter()
         .map(|a| a[a.len() - min_t..].to_vec())
         .collect();
+    // Appending `-R` ensures PBO remains meaningful even for a single strategy + tight neighborhood perturbations
+    // by testing whether positive IS performance flips negative across complementary OOS half-samples.
     if symmetric_negatives {
         let negs: Vec<Vec<f64>> = cols
             .iter()
@@ -507,6 +567,8 @@ pub fn array_split_ranges(n: usize, n_blocks: usize) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// Compute the maximum share of positive block returns contributed by any single block across `n_blocks` chronological slices (`[1/n_blocks ..= 1.0]`).
+///
 /// Exact port of `build-A-bot/src/lab/falsification.py:_compute_regime_concentration`.
 pub fn calendar_regime_concentration(returns: &[f64], n_blocks: usize) -> f64 {
     if returns.len() < n_blocks || n_blocks == 0 {

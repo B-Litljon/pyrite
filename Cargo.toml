@@ -1,3 +1,15 @@
+# ==============================================================================
+# Pyrite Workspace Cargo Manifest
+# ------------------------------------------------------------------------------
+# Pyrite is split into two crates to keep incremental compile times fast:
+#   1. `crates/pyrite-core`   — Pure compute engine: blinded Polars vault reader,
+#      167 causal indicators (native Rust + dynamic C TA-Lib FFI), 8 strategies,
+#      JSON Rule DSL compiler, IS feature Parquet exporter, 2-probe Truncated-Prefix
+#      Canary, and 7-gate statistical falsification judge (DSR, 8-block CSCV PBO).
+#   2. `crates/pyrite-server` — Axum HTTP/WebSocket server on 127.0.0.1:8788,
+#      18-tool dual HTTP/stdio MCP server, SQLite state & trial-budget ledger,
+#      causal bar-by-bar replay state machine, and sandboxed subprocess runner.
+# ==============================================================================
 [workspace]
 resolver = "2"
 members = [
@@ -19,6 +31,10 @@ chrono = { version = "0.4", features = ["serde"] }
 toml = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+# IMPORTANT: Keep `debug = 0` across all profiles!
+# Linking `polars-0.55` with full DWARF debug symbols causes `rust-lld` to stall
+# for 20+ minutes and consume several GB of RAM on a 27 GB laptop. Keeping
+# `debug = 0` holds incremental checks/tests down to ~2–9 seconds.
 [profile.dev]
 debug = 0
 

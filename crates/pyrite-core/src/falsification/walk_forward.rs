@@ -1,34 +1,74 @@
+//! Purged expanding-window walk-forward fold evaluation and chronological calendar regime blocks.
+//!
+//! # Plain-English Role
+//! Full-sample Sharpe ratios can hide severe temporal decay—for instance, a strategy that made 100%
+//! of its money in 2008–2011 and bled slowly for the next decade. This module decomposes an in-sample
+//! net-return stream into purged expanding-window walk-forward folds and contiguous calendar regime
+//! blocks so the UI scorecard immediately surfaces era-by-era consistency.
+//!
+//! # Exact Mechanism
+//! - `evaluate_walk_forward_folds`: Reserves the initial 20% (`>= 10` bars) of the evaluated IS stream
+//!   as the expanding training base, splits the remaining 80% into `2..=8` balanced test folds via
+//!   `array_split_ranges`, inserts a `purge_bars` buffer before each fold's `test_start_sec` to mark
+//!   the non-overlapping `train_end_sec`, and marks a fold `passed` when `test_sharpe_ann > 0.0`.
+//! - `evaluate_regime_blocks`: Splits the return stream into `n_blocks` equal chronological eras and
+//!   computes each block's compounded return, annualized Sharpe, max drawdown, and `positive_share`
+//!   of total positive era gains.
+
 use crate::falsification::stats::{array_split_ranges, sample_moments_biased};
 use serde::{Deserialize, Serialize};
 
+/// Performance summary for a single purged expanding-window walk-forward test fold inside the IS window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalkForwardFold {
+    /// 1-based sequential fold index (`1..=n_folds`).
     pub fold_index: usize,
+    /// UTC Unix epoch seconds at the start of the expanding training window.
     pub train_start_sec: i64,
+    /// UTC Unix epoch seconds at the purged end of the expanding training window.
     pub train_end_sec: i64,
+    /// UTC Unix epoch seconds at the start of this fold's out-of-train test slice.
     pub test_start_sec: i64,
+    /// UTC Unix epoch seconds at the final bar of this fold's test slice.
     pub test_end_sec: i64,
+    /// Formatted date label (`<YYYY-MM-DD>`) for `test_start_sec`.
     pub test_start_date: String,
+    /// Formatted date label (`<YYYY-MM-DD>`) for `test_end_sec`.
     pub test_end_date: String,
+    /// Number of evaluated return observations in this test fold.
     pub n_test_bars: usize,
+    /// Annualized Sharpe ratio achieved on this fold's test slice.
     pub test_sharpe_ann: f64,
+    /// Compounded total return fraction (`eq - 1.0`) over this fold's test slice.
     pub test_return: f64,
+    /// Peak-to-trough maximum drawdown fraction (`0.0..=1.0`) within this fold's test slice.
     pub test_max_drawdown: f64,
+    /// `true` when `test_sharpe_ann > 0.0`.
     pub passed: bool,
 }
 
+/// Performance and profit-concentration summary for one chronological calendar block of the IS timeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegimeBlock {
+    /// 1-based chronological block index (`1..=n_blocks`).
     pub block_index: usize,
+    /// Formatted start date (`<YYYY-MM-DD>`) of the block.
     pub start_date: String,
+    /// Formatted end date (`<YYYY-MM-DD>`) of the block.
     pub end_date: String,
+    /// Number of bar observations inside the block.
     pub n_bars: usize,
+    /// Compounded net return fraction (`eq - 1.0`) inside the block.
     pub total_return: f64,
+    /// Annualized Sharpe ratio inside the block.
     pub sharpe_ann: f64,
+    /// Maximum peak-to-trough drawdown fraction (`0.0..=1.0`) inside the block.
     pub max_drawdown: f64,
+    /// Share (`0.0..=1.0`) of total positive block-summed returns contributed by this block.
     pub positive_share: f64,
 }
 
+/// Partition an IS return stream into `n_folds` (`clamped to 2..=8`) purged expanding-window test folds.
 pub fn evaluate_walk_forward_folds(
     returns: &[f64],
     dates_sec: &[i64],
@@ -59,6 +99,7 @@ pub fn evaluate_walk_forward_folds(
         if test_e <= test_s + 2 {
             continue;
         }
+        // Cap effective purge at `test_s / 2` so short series never collapse the expanding training window to 0 bars.
         let train_end_idx = test_s.saturating_sub(purge_bars.min(test_s / 2)).max(1) - 1;
         let slice = &returns[test_s..test_e];
         let (mean, std_ddof1, _, _) = sample_moments_biased(slice);
@@ -88,6 +129,7 @@ pub fn evaluate_walk_forward_folds(
     folds
 }
 
+/// Partition an IS return stream into `n_blocks` equal calendar blocks and compute per-era Sharpe, drawdown, and profit concentration.
 pub fn evaluate_regime_blocks(
     returns: &[f64],
     date_labels: &[String],
@@ -134,11 +176,13 @@ pub fn evaluate_regime_blocks(
     out
 }
 
+/// Compound a slice of simple period returns into `(total_return, max_drawdown)` fractions.
 pub fn compute_return_and_dd(returns: &[f64]) -> (f64, f64) {
     let mut eq = 1.0f64;
     let mut peak = 1.0f64;
     let mut max_dd = 0.0f64;
     for &r in returns {
+        // Floor single-step wealth multiplier at `1e-9` so extreme synthetic `-100%+` shocks stay finite.
         let step = (1.0 + r).max(1e-9);
         eq *= step;
         if eq > peak {

@@ -1,3 +1,25 @@
+/**
+ * Right-drawer strategy falsification runner, MCP hub, and kill-gate scorecard inspector.
+ *
+ * Plain English:
+ * Serves as the scientific audit center of the Pyrite workbench. Researchers use
+ * this panel to pre-register economic hypotheses with fixed trial caps, run
+ * compiled pure-Rust strategies or custom DSL rule sets, import legacy
+ * `build-A-bot` artifacts, connect external LLM/ML agents via Pyrite's native
+ * MCP server, inspect statistical kill-gate verdicts, and investigate drawdowns.
+ *
+ * Mechanism:
+ * - Coordinates four sub-modes (`"native"`, `"builder"`, `"artifact"`, `"mcp"`),
+ *   all of which normalize their outputs into `FalsificationResultView` (`activeResult`).
+ * - Tracks multiple-testing discipline: every run charges the vault's SQLite
+ *   trial ledger (`dsr_n_trials` in Bailey-Lopez de Prado Deflated Sharpe Ratio)
+ *   and optionally decrements a pre-registered `HypothesisRecord` budget.
+ * - Renders the full multi-stage falsification audit: `SURVIVED_IS_GATES` vs.
+ *   `KILL` banner, zero-lookahead `CanaryAuditReport`, 8 key risk/overfitting
+ *   metrics (including 2x friction Sharpe and CSCV PBO), individual gate checks,
+ *   walk-forward fold table, 4-block chronological regime concentration bars,
+ *   `DropInvestigator`, and one-click reloadable SQLite `Recent Runs`.
+ */
 import React, { useEffect, useState } from "react";
 import {
   FlaskConical,
@@ -26,21 +48,39 @@ import type {
   StrategySpecMeta,
 } from "../types";
 
+/**
+ * Props passed from `App` to `FalsificationPanel`.
+ */
 interface FalsificationPanelProps {
+  /** Active blinded vault ID (`dataset_id`). */
   vaultId: string;
+  /** Active ticker symbol under inspection. */
   symbol: string;
+  /** Active Polars resampling interval (`"5m"` .. `"1mo"`). */
   timeframe: string;
+  /** Catalog of compiled pure-Rust falsification strategies (`GET /api/strategies/catalog`). */
   strategies: StrategySpecMeta[];
+  /** Full indicator catalog forwarded to `StrategyBuilder` for DSL alias binding. */
   indicatorCatalog: IndicatorCatalogEntry[];
+  /** User-authored custom DSL strategies saved in SQLite. */
   customStrategies: CustomStrategyRecord[];
+  /** Built-in starter DSL strategy templates. */
   dslPresets: DslStrategySpec[];
+  /** Pre-registered hypotheses and trial budgets stored in SQLite. */
   hypotheses: HypothesisRecord[];
+  /** Transport endpoints and tool list for Pyrite's built-in Rust MCP server. */
   mcpInfo: McpInfo | null;
+  /** Read-only legacy `build-A-bot` artifacts discovered in `experiments/`. */
   artifacts: ArtifactCatalogEntry[];
+  /** Recent cached SQLite experiment runs (native, DSL, and MCP external ML models). */
   recentRuns: StrategyRunSummary[];
+  /** Currently plotted falsification run and scorecard, or `null` if none active. */
   activeResult: FalsificationResultView | null;
+  /** `true` while a Rust backtest, DSL run, or artifact import is in flight. */
   loading: boolean;
+  /** Latest falsification error message from the backend, or `null`. */
   error: string | null;
+  /** Triggers `POST /api/falsification/run` for a compiled pure-Rust strategy. */
   onRunStrategy: (payload: {
     strategy_id: string;
     params: Record<string, unknown>;
@@ -49,20 +89,31 @@ interface FalsificationPanelProps {
     n_folds: number;
     hypothesis_id?: string;
   }) => void;
+  /** Pre-registers a new economic thesis and trial cap via `POST /api/hypotheses`. */
   onOpenHypothesis: (payload: {
     title: string;
     thesis: string;
     trial_budget: number;
   }) => Promise<void>;
+  /** Saves a custom `DslStrategySpec` to SQLite without executing a run. */
   onSaveCustomStrategy: (spec: DslStrategySpec) => Promise<void>;
+  /** Deletes a saved custom DSL strategy from SQLite. */
   onDeleteCustomStrategy: (id: string) => Promise<void>;
+  /** Executes (and optionally saves) a custom `DslStrategySpec` in Rust. */
   onRunCustomStrategy: (spec: DslStrategySpec, save: boolean) => Promise<void>;
+  /** Loads and scores a read-only legacy artifact from `experiments/`. */
   onLoadArtifact: (artifactId: string) => void;
+  /** Reloads a cached native, DSL, or MCP-submitted external ML experiment from SQLite. */
   onLoadStoredRun: (runId: string) => void;
+  /** Re-syncs SQLite runs, hypotheses, custom DSL specs, and MCP-pinned drawings. */
   onRefreshExternal: () => void;
+  /** Clears the active falsification overlay and equity/ML sub-panes from `ChartCanvas`. */
   onClearResult: () => void;
 }
 
+/**
+ * Tabbed falsification runner, hypothesis ledger UI, MCP connection card, and scorecard view.
+ */
 export const FalsificationPanel: React.FC<FalsificationPanelProps> = ({
   vaultId,
   symbol,
@@ -88,25 +139,32 @@ export const FalsificationPanel: React.FC<FalsificationPanelProps> = ({
   onRefreshExternal,
   onClearResult,
 }) => {
+  // Active sub-mode inside the Falsification drawer (`Run` | `Builder` | `Artifacts` | `MCP`)
   const [mode, setMode] = useState<"native" | "builder" | "artifact" | "mcp">(
     "native",
   );
+  // Selected native Rust strategy ID, hyperparameter values, friction overrides, and WF fold count
   const [strategyId, setStrategyId] = useState<string>("");
   const [params, setParams] = useState<Record<string, unknown>>({});
   const [slippageBps, setSlippageBps] = useState<number>(2.0);
   const [commissionBps, setCommissionBps] = useState<number>(0.5);
   const [nFolds, setNFolds] = useState<number>(4);
+  // Selected read-only legacy artifact ID
   const [selectedArtifactId, setSelectedArtifactId] = useState<string>("");
+  // Hypothesis pre-registration selector & inline creation form state
   const [selectedHypId, setSelectedHypId] = useState<string>("");
   const [showNewHyp, setShowNewHyp] = useState(false);
   const [newHypTitle, setNewHypTitle] = useState("");
   const [newHypThesis, setNewHypThesis] = useState("");
   const [newHypBudget, setNewHypBudget] = useState(20);
+  // Tracks which MCP config snippet button (`"http"` or `"stdio"`) was just copied
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  // Resolve currently selected native strategy descriptor (defaulting to first catalog entry)
   const activeStrat =
     strategies.find((s) => s.id === strategyId) || strategies[0];
 
+  // Hydrate default hyperparameters and friction assumptions whenever the selected native strategy changes
   useEffect(() => {
     if (!activeStrat) return;
     if (!strategyId) setStrategyId(activeStrat.id);
@@ -119,18 +177,27 @@ export const FalsificationPanel: React.FC<FalsificationPanelProps> = ({
     setCommissionBps(activeStrat.default_friction.commission_bps);
   }, [activeStrat?.id]);
 
+  // Pre-select the first discovered legacy artifact once the catalog finishes loading
   useEffect(() => {
     if (!selectedArtifactId && artifacts.length > 0) {
       setSelectedArtifactId(artifacts[0].id);
     }
   }, [artifacts, selectedArtifactId]);
 
+  /**
+   * Copies an MCP endpoint URL or JSON config snippet to the clipboard and flashes
+   * a checkmark confirmation for 1.5 seconds.
+   */
   const copyText = (key: string, text: string) => {
     navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 1500);
   };
 
+  /**
+   * Renders a dynamic slider (`int` / `float`) or checkbox (`bool`) control for
+   * a native Rust strategy's `ParamSchema` entry.
+   */
   const renderParam = (ps: ParamSchema) => {
     const val = params[ps.key] ?? ps.default_value;
     const pt = ps.param_type;
@@ -189,6 +256,7 @@ export const FalsificationPanel: React.FC<FalsificationPanelProps> = ({
 
   const sc = activeResult?.scorecard;
 
+  // Ready-to-paste `mcpServers` JSON block for Claude Desktop, Antigravity, or opencode
   const stdioConfigSnippet = mcpInfo
     ? JSON.stringify(
         {

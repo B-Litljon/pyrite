@@ -1,3 +1,27 @@
+//! Core `Strategy` trait, transaction-cost & kill-gate configurations, registry, and 8 native Rust reference strategies.
+//!
+//! # Plain-English Role
+//! `strategies` defines what a testable trading hypothesis looks like inside Pyrite and ships 8
+//! strictly causal, pure-Rust reference strategies ported from `build-A-bot`. Two are cross-sectional
+//! multi-asset portfolio allocators (`etf20_cand_03` sector risk parity and `cry_cand_03` spot crypto
+//! TSMOM) and six are single-symbol technical and regime-routing baselines (Donchian breakout, dual
+//! SMA crossover, Bollinger breakout, RSI mean reversion, MACD + 50-EMA momentum, and the NATR/PPO
+//! causal regime router). Together they provide deterministic falsification benchmarks across every
+//! asset class and timeframe.
+//!
+//! # Exact Mechanism
+//! - **Unified `Strategy` Contract**: Each implementation declares self-describing `StrategySpecMeta`
+//!   (scope, leverage/weight caps, rebalance cadence, warm-up lookback, `FrictionConfig`,
+//!   `KillCriteriaConfig`, and `ParamSchema`) and generates unlevered causal target weights—either a
+//!   `T x N` matrix (`generate_panel_weights` for `MultiAssetVault`) or a length-`T` vector
+//!   (`generate_symbol_weights` for `SingleSymbol`).
+//! - **Automatic Neighborhood Perturbation (`Strategy::perturbation_params`)**: Perturbs up to two
+//!   leading numeric parameters by `+/-15%` (up to 4 neighbors) within their schema bounds so
+//!   `runner` can test parameter-cliff fragility and 8-block symmetric CSCV PBO automatically.
+//! - **Strict Causality**: Every strategy computes bar `t` weights exclusively from prices and
+//!   covariates observed at or before bar `t` close; `runner` then executes weight `w[t]` at
+//!   `open[t + 1 + delay] -> open[t + 2 + delay]`, verified at runtime by prefix-truncation invariance.
+
 use crate::indicators::atr_bands::compute_wilder_atr;
 use crate::indicators::{
     compute_ema_series, compute_sma_series, param_f64, param_i64, ParamSchema, ParamType,
@@ -9,26 +33,36 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+/// Execution universe scope of a `Strategy` (`T x N` cross-sectional vault panel vs single-symbol bar series).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StrategyScope {
+    /// Cross-sectional multi-asset allocator operating on an entire `VaultPanel` simultaneously.
     MultiAssetVault,
+    /// Single-instrument directional strategy operating on a resampled `&[OhlcvBar]` slice.
     SingleSymbol,
 }
 
+/// Transaction-cost and execution-latency assumptions applied to turnover during simulation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrictionConfig {
+    /// One-way market impact / half-spread slippage in basis points (`1 bps = 0.01%`).
     pub slippage_bps: f64,
+    /// One-way exchange / brokerage commission in basis points.
     pub commission_bps: f64,
+    /// Multiplicative spread-regime scalar applied to `slippage_bps` (`1.0` for baseline).
     pub spread_mult: f64,
+    /// Additional whole-bar execution delay beyond standard next-open (`t + 1`) execution.
     pub delay_bars: usize,
 }
 
 impl FrictionConfig {
+    /// Total one-way turnover cost in basis points (`slippage_bps * spread_mult + commission_bps`).
     pub fn effective_cost_bps(&self) -> f64 {
         self.slippage_bps * self.spread_mult + self.commission_bps
     }
 
+    /// Construct a `2x` friction-torture configuration doubling both slippage and commission and adding `extra_delay` bars.
     pub fn stressed_2x(&self, extra_delay: usize) -> Self {
         Self {
             slippage_bps: self.slippage_bps * 2.0,
@@ -39,13 +73,20 @@ impl FrictionConfig {
     }
 }
 
+/// Quantitative pass/fail thresholds defining Pyrite's in-sample falsification kill gates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KillCriteriaConfig {
+    /// Minimum Bailey & López de Prado Deflated Sharpe Ratio probability (`0.95`).
     pub min_dsr: f64,
+    /// Maximum Combinatorially Symmetric Cross-Validation Probability of Backtest Overfitting (`0.25`).
     pub max_pbo: f64,
+    /// Minimum annualized Sharpe ratio required under `2x` friction torture across `delay in {0, 1}` (`0.50`).
     pub min_sharpe_after_2x_friction: f64,
+    /// Maximum tolerable peak-to-trough equity drawdown fraction (`0.25` = `25%`).
     pub max_drawdown: f64,
+    /// Reference minimum trade count for statistical sample adequacy (`30`).
     pub min_oos_trades: usize,
+    /// Maximum share of positive cumulative P&L permitted from any single 4-block calendar era (`0.60`).
     pub max_regime_concentration: f64,
 }
 
@@ -62,26 +103,44 @@ impl Default for KillCriteriaConfig {
     }
 }
 
+/// Complete declarative specification, risk limits, friction defaults, and parameter schema for a `Strategy`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategySpecMeta {
+    /// Unique stable snake_case strategy identifier.
     pub id: String,
+    /// Human-readable display title.
     pub name: String,
+    /// Summary of the strategy's signal logic and risk management.
     pub description: String,
+    /// Execution universe (`MultiAssetVault` or `SingleSymbol`).
     pub scope: StrategyScope,
+    /// Provenance pointer to the original `build-A-bot` Python blueprint or trial number.
     pub reference_blueprint: String,
+    /// List of vault `dataset_id`s best suited to this strategy's asset-class assumptions.
     pub recommended_vaults: Vec<String>,
+    /// Whether negative target weights (short positions) are permitted after weight projection.
     pub allow_short: bool,
+    /// Maximum sum of absolute portfolio weights (`sum_j |w_j|`) enforced by `project_weights`.
     pub max_gross_leverage: f64,
+    /// Maximum absolute weight (`|w_j|`) permitted on any single instrument.
     pub max_position_weight: f64,
+    /// Bar interval between portfolio rebalances (`1` = every bar, `10` = every 10 trading days).
     pub rebalance_cadence_bars: usize,
+    /// Initial warm-up bars skipped before performance measurement begins (and used to compute `extra_purge`).
     pub feature_lookback_bars: usize,
+    /// Typical maximum holding horizon in bars (added to `delay_bars` when computing panel boundary purge).
     pub max_holding_bars: usize,
+    /// Baseline transaction-cost assumptions for this strategy's asset class.
     pub default_friction: FrictionConfig,
+    /// Kill-gate thresholds applied when grading this strategy's `KillGateScorecard`.
     pub kill_criteria: KillCriteriaConfig,
+    /// Configurable parameters exposed in the UI and perturbed during CSCV PBO / stability audits.
     pub param_schema: Vec<ParamSchema>,
 }
 
+/// Core trait implemented by all native Rust and compiled DSL strategies evaluated by Pyrite's falsification runner.
 pub trait Strategy: Send + Sync {
+    /// Return static metadata, risk bounds, default friction, kill criteria, and parameter schemas.
     fn meta(&self) -> StrategySpecMeta;
 
     /// Generate T x N raw target portfolio weights for MultiAssetVault strategies.
@@ -98,6 +157,8 @@ pub trait Strategy: Send + Sync {
         let mut out = Vec::new();
         let base_map = base_params.as_object().cloned().unwrap_or_default();
 
+        // Perturb the leading numeric parameters by `+/-15%` (collecting up to 4 distinct neighbors)
+        // to test whether the strategy sits on a razor-thin overfitted spike or a broad plateau.
         for schema in &meta.param_schema {
             if out.len() >= 4 {
                 break;
@@ -152,6 +213,7 @@ pub trait Strategy: Send + Sync {
     }
 }
 
+/// Deterministic, thread-safe registry of built-in and dynamically compiled `Strategy` implementations.
 #[derive(Clone)]
 pub struct StrategyRegistry {
     order: Vec<String>,
@@ -165,6 +227,7 @@ impl Default for StrategyRegistry {
 }
 
 impl StrategyRegistry {
+    /// Construct a `StrategyRegistry` populated with all 8 native Rust reference strategies.
     pub fn with_defaults() -> Self {
         let mut reg = Self {
             order: Vec::new(),
@@ -181,6 +244,7 @@ impl StrategyRegistry {
         reg
     }
 
+    /// Insert or replace a `Strategy` in the registry while preserving insertion order in `catalog()`.
     pub fn register(&mut self, strat: Arc<dyn Strategy>) {
         let id = strat.meta().id;
         if !self.map.contains_key(&id) {
@@ -189,6 +253,7 @@ impl StrategyRegistry {
         self.map.insert(id, strat);
     }
 
+    /// Return `StrategySpecMeta` for every registered strategy in deterministic registration order.
     pub fn catalog(&self) -> Vec<StrategySpecMeta> {
         self.order
             .iter()
@@ -196,6 +261,7 @@ impl StrategyRegistry {
             .collect()
     }
 
+    /// Look up a registered `Strategy` by `id`.
     pub fn get(&self, id: &str) -> Option<Arc<dyn Strategy>> {
         self.map.get(id).cloned()
     }
@@ -206,6 +272,7 @@ impl StrategyRegistry {
 // Exact port of build-A-bot `candidates/etf20_cand_03_vol_managed_corr_risk_parity.py`
 // =========================================================================
 
+/// Cross-sectional multi-asset ETF strategy: correlation-penalized sector risk parity with sigmoid trend gating, vol-ratio throttle, and VIX damper (`etf20_cand_03`).
 pub struct EtfVolManagedCorrRiskParity;
 
 impl Strategy for EtfVolManagedCorrRiskParity {
@@ -385,7 +452,8 @@ impl Strategy for EtfVolManagedCorrRiskParity {
                 u[i] = trend_gate / (v_med_eff[i] * (1.0 + corr_penalty * avg_pos_corr));
             }
 
-            // Sector risk equalization
+            // Sector risk equalization: normalize intra-sector scores `p_s`, compute full quadratic
+            // sector variance `p_s^T Sigma_s p_s`, and scale each sector inversely by `sigma_s`.
             let mut by_sector: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
             for (local_i, &col_j) in active_cols.iter().enumerate() {
                 let sec = panel.sectors[t][col_j].as_str();
@@ -482,6 +550,7 @@ impl Strategy for EtfVolManagedCorrRiskParity {
     }
 }
 
+/// Compute Bessel-corrected sample standard deviation for column `col` over `ret_mat[start..end]`, requiring at least `min_count` finite rows.
 fn col_window_std(
     ret_mat: &[Vec<f64>],
     start: usize,
@@ -518,6 +587,7 @@ fn col_window_std(
     }
 }
 
+/// Compute symmetric pairwise Pearson correlation matrix across `active_cols` over `ret_mat[start..end]` (defaulting sparse pairs to `0.0`).
 fn compute_pairwise_corr(
     ret_mat: &[Vec<f64>],
     start: usize,
@@ -586,6 +656,7 @@ fn compute_pairwise_corr(
 // Exact port of build-A-bot `candidates/cry_cand_03_vol_managed_crypto_tsmom.py`
 // =========================================================================
 
+/// Cross-sectional spot crypto time-series momentum strategy with 14/30/90d vol-normalized horizons, perp funding overheat brake, and `18%` portfolio vol cap (`cry_cand_03`).
 pub struct CryptoVolManagedTsmom;
 
 impl Strategy for CryptoVolManagedTsmom {
@@ -676,6 +747,7 @@ impl Strategy for CryptoVolManagedTsmom {
             return Ok(weights);
         }
 
+        // Restrict allocations strictly to spot legs (`is_perp < 0.5`), reading perpetual columns only for funding-rate overheat signals.
         let spot_idxs: Vec<usize> = (0..n_len).filter(|&i| panel.is_perp[i] < 0.5).collect();
         if spot_idxs.is_empty() {
             return Ok(weights);
@@ -738,6 +810,8 @@ impl Strategy for CryptoVolManagedTsmom {
                 raw[lk] = pos_sig * overheat_brake * (0.20 / vol) / (m as f64);
             }
 
+            // Blend `35%` diagonal (zero-correlation) variance with `65%` unit-correlation variance to estimate
+            // stressed crypto portfolio volatility (`est_corr_vol`) and scale down whenever it exceeds `18%` annualized.
             let port_vol_sq: f64 = raw
                 .iter()
                 .zip(vols.iter())
@@ -778,6 +852,7 @@ impl Strategy for CryptoVolManagedTsmom {
 // Causal Donchian Channel Breakout + ATR Trailing Stop
 // =========================================================================
 
+/// Causal single-symbol Donchian high/low channel breakout strategy with Wilder ATR trailing stop protection.
 pub struct DonchianAtrBreakout;
 
 impl Strategy for DonchianAtrBreakout {
@@ -874,6 +949,7 @@ impl Strategy for DonchianAtrBreakout {
 
         for t in warmup..n {
             let cur_atr = atr[t].unwrap_or(0.0);
+            // Exclude bar `t` from the channel window (`bars[t - lb .. t]`) so `close[t] > prev_high` is a genuine causal breakout.
             let prev_high = bars[t - entry_lb..t]
                 .iter()
                 .map(|b| b.high)
@@ -924,6 +1000,7 @@ impl Strategy for DonchianAtrBreakout {
 // Shared Causal Indicator Helpers for build-A-bot Concrete Strategies
 // =========================================================================
 
+/// Compute strictly causal Wilder-smoothed RSI (`0..=100`) over `closes`, returning `None` for indices `< period`.
 fn compute_wilder_rsi_series(closes: &[f64], period: usize) -> Vec<Option<f64>> {
     let n = closes.len();
     let mut out = vec![None; n];
@@ -966,8 +1043,10 @@ fn compute_wilder_rsi_series(closes: &[f64], period: usize) -> Vec<Option<f64>> 
     out
 }
 
+/// Tuple alias `(upper_band, middle_sma, lower_band)` returned by `compute_bbands_series`.
 type BandTriple = (Vec<Option<f64>>, Vec<Option<f64>>, Vec<Option<f64>>);
 
+/// Compute causal Bollinger Bands (`SMA +/- std_mult * pop_stdev`) over `closes`, matching TA-Lib `BBANDS` population-stdev (`1 / period`) convention.
 fn compute_bbands_series(
     closes: &[f64],
     period: usize,
@@ -992,6 +1071,7 @@ fn compute_bbands_series(
     (upper, middle, lower)
 }
 
+/// Compute causal `(macd_line, signal_line)` from `EMA(fast) - EMA(slow)` and an `EMA(signal)` smoothed over defined MACD points.
 fn compute_macd_series(
     closes: &[f64],
     fast: usize,
@@ -1004,6 +1084,8 @@ fn compute_macd_series(
     let mut macd = vec![None; n];
     let mut valid_indices = Vec::new();
     let mut valid_vals = Vec::new();
+    // Compact non-`None` MACD differences first so `compute_ema_series` seeds cleanly after `slow` warms up,
+    // then scatter the smoothed signal values back to their original bar indices.
     for i in 0..n {
         if let (Some(f), Some(s)) = (ema_fast[i], ema_slow[i]) {
             let v = f - s;
@@ -1020,6 +1102,7 @@ fn compute_macd_series(
     (macd, sig_line)
 }
 
+/// Compute the causal empirical CDF percentile rank (`(0, 1]`) of the final finite sample within `slice`, requiring `>= min_samples` finite points.
 fn trailing_pctile_rank(slice: &[Option<f64>], min_samples: usize) -> Option<f64> {
     let finite: Vec<f64> = slice
         .iter()
@@ -1033,6 +1116,7 @@ fn trailing_pctile_rank(slice: &[Option<f64>], min_samples: usize) -> Option<f64
     Some((le_count as f64) / (finite.len() as f64))
 }
 
+/// Default list of recommended cross-asset vaults shared by all single-symbol reference strategies.
 fn common_single_symbol_vaults() -> Vec<String> {
     vec![
         "multi_asset_etf_daily_20y_v1".to_string(),
@@ -1046,6 +1130,7 @@ fn common_single_symbol_vaults() -> Vec<String> {
 // Concrete Strategy #4: build-A-bot `sma_crossover.py`
 // =========================================================================
 
+/// Causal Rust port of `build-A-bot` `SMACrossoverStrategy` (fast/slow SMA crossover with Wilder ATR trailing stop).
 pub struct SmaCrossoverStrategy;
 
 impl Strategy for SmaCrossoverStrategy {
@@ -1185,6 +1270,7 @@ impl Strategy for SmaCrossoverStrategy {
 // Concrete Strategy #5: build-A-bot `bollinger_breakout.py`
 // =========================================================================
 
+/// Causal Rust port of `build-A-bot` `BollingerBreakoutStrategy` (upper/lower band breakouts with middle-band and ATR stop exits).
 pub struct BollingerBreakoutStrategy;
 
 impl Strategy for BollingerBreakoutStrategy {
@@ -1325,6 +1411,7 @@ impl Strategy for BollingerBreakoutStrategy {
 // Concrete Strategy #6: build-A-bot `rsi_mean_reversion.py`
 // =========================================================================
 
+/// Causal Rust port of `build-A-bot` `RSIMeanReversionStrategy` (oversold/overbought recovery crosses with `RSI 50` and ATR stop exits).
 pub struct RsiMeanReversionStrategy;
 
 impl Strategy for RsiMeanReversionStrategy {
@@ -1465,6 +1552,7 @@ impl Strategy for RsiMeanReversionStrategy {
 // Concrete Strategy #7: build-A-bot `momentum.py` (MACD + Trend EMA)
 // =========================================================================
 
+/// Causal Rust port of `build-A-bot` `MomentumStrategy` (MACD signal-line crossover filtered by a higher-order trend EMA and ATR(14) stop).
 pub struct MacdEmaMomentumStrategy;
 
 impl Strategy for MacdEmaMomentumStrategy {
@@ -1613,6 +1701,7 @@ impl Strategy for MacdEmaMomentumStrategy {
 // Concrete Strategy #8: build-A-bot `regime_router.py` + `behavior_tagger.py`
 // =========================================================================
 
+/// Causal Rust port of `build-A-bot` `RegimeRouterStrategy` + `behavior_tagger` routing trend/range/chop terciles via trailing `NATR(14)` and `|PPO(12, 26)|` ranks.
 pub struct NatrPpoRegimeRouterStrategy;
 
 impl Strategy for NatrPpoRegimeRouterStrategy {
@@ -1733,6 +1822,7 @@ impl Strategy for NatrPpoRegimeRouterStrategy {
         let (bb_up, bb_mid, bb_lo) = compute_bbands_series(&closes, bb_p, 2.0);
         let rsi = compute_wilder_rsi_series(&closes, rsi_p);
 
+        // Tercile percentile-rank boundaries (`1/3` and `2/3`) partitioning trend strength and volatility regimes.
         const LOW_CUT: f64 = 1.0 / 3.0;
         const HIGH_CUT: f64 = 2.0 / 3.0;
 

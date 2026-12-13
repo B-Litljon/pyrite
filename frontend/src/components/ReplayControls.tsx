@@ -1,26 +1,64 @@
+/**
+ * Transport control bar for zero-lookahead Causal WebSocket Replay.
+ *
+ * Plain English:
+ * Lets the researcher enter a strict historical bar-by-bar replay mode—playing,
+ * pausing, stepping forward `+1 Bar`, changing playback speed (`1x` to `100x`),
+ * jumping to a specific In-Sample date, or scrubbing a bar-index slider.
+ *
+ * Mechanism:
+ * Instead of merely hiding future candles on the client (where future prices
+ * or full-sample indicator values could leak), toggling replay opens a stateful
+ * `/api/ws/replay` WebSocket session on the Rust server. Each transport button
+ * dispatches a JSON command (`play`, `pause`, `step`, `set_speed`, `seek_date`,
+ * `seek_index`) over the socket, and the Rust backend streams back only bars
+ * `0..=cursor` (clamped at `isCutoff`) alongside causally recomputed indicators.
+ */
 import React, { useState } from "react";
 import { Play, Pause, SkipForward, Radio, Calendar, Square } from "lucide-react";
 
+/**
+ * Props connecting `ReplayControls` to `App`'s `/api/ws/replay` WebSocket state machine.
+ */
 interface ReplayControlsProps {
+  /** Whether Causal WebSocket Replay mode is currently enabled. */
   active: boolean;
+  /** Whether the `/api/ws/replay` WebSocket handshake is open and live. */
   connected: boolean;
+  /** Whether the server-side replay ticker is actively streaming `bar_tick` frames. */
   playing: boolean;
+  /** Current server playback multiplier (`1`, `5`, `25`, or `100` bars/sec). */
   speed: number;
+  /** Zero-based index of the latest revealed historical bar in the IS series. */
   cursor: number;
+  /** Total number of In-Sample bars available up to `isCutoff`. */
   totalBars: number;
+  /** ISO date string of the bar currently at `cursor`. */
   currentDate: string;
+  /** Hard In-Sample cutoff date (`YYYY-MM-DD`), used to cap the `<input type="date">` picker. */
   isCutoff: string;
+  /** Enters or exits Causal WebSocket Replay mode (opening or closing the socket). */
   onToggleReplay: () => void;
+  /** Sends `{ type: "play" }` over the WebSocket. */
   onPlay: () => void;
+  /** Sends `{ type: "pause" }` over the WebSocket. */
   onPause: () => void;
+  /** Sends `{ type: "step" }` to reveal strictly one additional historical bar. */
   onStep: () => void;
+  /** Sends `{ type: "set_speed", speed }` to adjust tick cadence on the Rust server. */
   onSetSpeed: (speed: number) => void;
+  /** Sends `{ type: "seek_date", date }` to reset the server cursor to a specific IS date. */
   onSeekDate: (date: string) => void;
+  /** Sends `{ type: "seek_index", index }` when dragging the timeline range scrubber. */
   onSeekIndex: (idx: number) => void;
 }
 
+/** Supported causal replay playback speed multipliers. */
 const SPEEDS = [1, 5, 25, 100];
 
+/**
+ * Horizontal transport strip rendered directly beneath the top header bar.
+ */
 export const ReplayControls: React.FC<ReplayControlsProps> = ({
   active,
   connected,
@@ -38,10 +76,12 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
   onSeekDate,
   onSeekIndex,
 }) => {
+  // Local controlled input value for the YYYY-MM-DD jump-to-date picker
   const [seekDateInput, setSeekDateInput] = useState("");
 
   return (
     <div className="replay-bar">
+      {/* Master toggle entering or exiting the live WebSocket replay session */}
       <button
         type="button"
         className={`btn btn-sm ${active ? "btn-primary" : ""}`}
@@ -53,6 +93,7 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
 
       {active ? (
         <>
+          {/* Connection status badge confirming zero future-bar transmission */}
           <span className="replay-pill">
             <span
               style={{
@@ -65,6 +106,7 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
             {connected ? "WS LIVE · ZERO LOOKAHEAD" : "CONNECTING..."}
           </span>
 
+          {/* Play / Pause and single-bar step controls */}
           <button
             type="button"
             className="btn btn-sm"
@@ -86,6 +128,7 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
             +1 Bar
           </button>
 
+          {/* Playback speed multiplier buttons */}
           <div className="tf-group">
             {SPEEDS.map((sp) => (
               <button
@@ -100,6 +143,7 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
             ))}
           </div>
 
+          {/* Calendar seek input hard-capped at `isCutoff` so OOS dates cannot be requested */}
           <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
             <Calendar size={12} color="#94a3b8" />
             <input
@@ -120,6 +164,7 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
             </button>
           </div>
 
+          {/* Bar-index scrubber slider */}
           <div
             style={{
               flex: 1,
@@ -139,6 +184,7 @@ export const ReplayControls: React.FC<ReplayControlsProps> = ({
             />
           </div>
 
+          {/* Current causal bar cursor readout */}
           <span className="mono" style={{ fontSize: 11, color: "#e2e8f0" }}>
             Bar {cursor + 1} / {totalBars} · {currentDate || "—"}
           </span>

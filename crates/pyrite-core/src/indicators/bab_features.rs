@@ -1,3 +1,25 @@
+//! Pure-Rust causal ports of `build-A-bot` V3 and Lab microstructure, volatility term structure, and regime features.
+//!
+//! # Plain-English Role
+//! Before Pyrite existed, `build-A-bot` defined four specialized non-TA-Lib quantitative feature
+//! families in Python (`src/ml/features/v3_features.py` and `src/lab/features.py`) covering candle
+//! wick/coil microstructure, return asymmetry, Parkinson/Kaufman volatility term structure, and
+//! Lo-MacKinlay variance ratios. Porting them directly into `pyrite-core` lets researchers plot
+//! them interactively, wire them into JSON DSL rules, and export them into IS Parquet bundles with
+//! Single Feature Truth—eliminating Python/Rust formula drift.
+//!
+//! # Exact Mechanism
+//! Registers four multi-series `SubPane` indicators under category `"build-A-bot Lab Features"`:
+//! 1. `BabV3MicrostructureIndicator` (`bab_v3_microstructure`): Intra-bar `range_coil`, `bar_body_pct`,
+//!    `bar_upper_wick_pct`, `bar_lower_wick_pct`, and `vol_rel`.
+//! 2. `BabLabMicrostructureIndicator` (`bab_lab_microstructure`): Trailing range percentile `ms_close_pos`,
+//!    return z-score `ms_ret_z`, positive-return share `ms_updown_vol`, and lag-1 return autocorrelation `ms_autocorr`.
+//! 3. `BabVolTermStructureIndicator` (`bab_vol_term_structure`): Fast/slow `NATR(14)` ratio `vts_natr_ratio`,
+//!    Kaufman Efficiency Ratio `vts_kaufman_er`, Parkinson range-to-close vol ratio `vts_parkinson_ratio`,
+//!    and `NATR` coefficient of variation `vts_vol_of_vol`.
+//! 4. `BabRegimeAutocorrIndicator` (`bab_regime_autocorr`): Fast/slow lag-1 return autocorrelations,
+//!    `|return|` volatility-clustering autocorrelation, and the Lo-MacKinlay `k`-horizon variance ratio.
+
 use crate::indicators::atr_bands::compute_wilder_atr;
 use crate::indicators::{
     param_i64, Indicator, IndicatorOutput, IndicatorPlacement, IndicatorPoint, IndicatorSeries,
@@ -7,9 +29,12 @@ use crate::vault::OhlcvBar;
 use anyhow::Result;
 use serde_json::{json, Value};
 
+/// Small positive stabilizer (`1e-12`) preventing zero-denominator NaNs in flat-bar feature ratios.
 const EPS: f64 = 1e-12;
+/// Shared catalog category grouping all four `build-A-bot` custom feature indicators in the UI.
 const CATEGORY_BAB_LAB: &str = "build-A-bot Lab Features";
 
+/// Compute causal close-to-close log returns `ln(close_i / close_{i-1})`, returning `None` at index `0` or on non-positive prices.
 fn compute_log_returns(bars: &[OhlcvBar]) -> Vec<Option<f64>> {
     let n = bars.len();
     let mut out = vec![None; n];
@@ -23,6 +48,7 @@ fn compute_log_returns(bars: &[OhlcvBar]) -> Vec<Option<f64>> {
     out
 }
 
+/// Compute a strict trailing `window`-bar arithmetic mean over `Option<f64>`, requiring every slot in the window to be `Some`.
 fn rolling_mean_opt(vals: &[Option<f64>], window: usize) -> Vec<Option<f64>> {
     let n = vals.len();
     let mut out = vec![None; n];
@@ -31,6 +57,7 @@ fn rolling_mean_opt(vals: &[Option<f64>], window: usize) -> Vec<Option<f64>> {
     }
     for i in (window - 1)..n {
         let slice = &vals[i + 1 - window..=i];
+        // Require a complete warm window (`all(is_some)`) so early warm-up gaps never bias rolling averages.
         if slice.iter().all(|v| v.is_some()) {
             let sum: f64 = slice.iter().map(|v| v.unwrap()).sum();
             out[i] = Some(sum / (window as f64));
@@ -39,6 +66,7 @@ fn rolling_mean_opt(vals: &[Option<f64>], window: usize) -> Vec<Option<f64>> {
     out
 }
 
+/// Compute a strict trailing `window`-bar Bessel-corrected (`window - 1`) sample variance over `Option<f64>`.
 fn rolling_var_opt(vals: &[Option<f64>], window: usize) -> Vec<Option<f64>> {
     let n = vals.len();
     let mut out = vec![None; n];
@@ -62,6 +90,7 @@ fn rolling_var_opt(vals: &[Option<f64>], window: usize) -> Vec<Option<f64>> {
     out
 }
 
+/// Compute a strict trailing `window`-bar sample standard deviation over `Option<f64>`.
 fn rolling_std_opt(vals: &[Option<f64>], window: usize) -> Vec<Option<f64>> {
     rolling_var_opt(vals, window)
         .into_iter()
@@ -69,12 +98,14 @@ fn rolling_std_opt(vals: &[Option<f64>], window: usize) -> Vec<Option<f64>> {
         .collect()
 }
 
+/// Compute trailing `window`-pair Pearson lag-1 autocorrelation `corr(x_t, x_{t-1})` clamped to `[-1.0, 1.0]`.
 fn rolling_lag1_corr_opt(vals: &[Option<f64>], window: usize) -> Vec<Option<f64>> {
     let n = vals.len();
     let mut out = vec![None; n];
     if window < 3 || n <= window {
         return out;
     }
+    // Start at `i = window` so the earliest index `k = i + 1 - window >= 1` always has a valid `k - 1` predecessor.
     for (i, slot) in out.iter_mut().enumerate().take(n).skip(window) {
         let mut xs = Vec::with_capacity(window);
         let mut ys = Vec::with_capacity(window);
@@ -111,6 +142,7 @@ fn rolling_lag1_corr_opt(vals: &[Option<f64>], window: usize) -> Vec<Option<f64>
     out
 }
 
+/// Pack an aligned `Option<f64>` slice into a styled `SeriesStyle::Line` `IndicatorSeries`, filtering non-finite values to `None`.
 fn build_line_series(
     bars: &[OhlcvBar],
     id: String,
@@ -145,6 +177,7 @@ fn build_line_series(
 // 1. V3 Base Microstructure (build-A-bot src/ml/features/v3_features.py)
 // =========================================================================
 
+/// Causal Rust port of `build-A-bot` `V3BaseFeatures` candle geometry, range coil, and relative volume features.
 pub struct BabV3MicrostructureIndicator;
 
 impl Indicator for BabV3MicrostructureIndicator {
@@ -292,6 +325,7 @@ impl Indicator for BabV3MicrostructureIndicator {
 // 2. Lab Microstructure Features (build-A-bot src/lab/features.py)
 // =========================================================================
 
+/// Causal Rust port of `build-A-bot` `LabMicrostructureFeatures` (`ms_close_pos`, `ms_ret_z`, `ms_updown_vol`, `ms_autocorr`).
 pub struct BabLabMicrostructureIndicator;
 
 impl Indicator for BabLabMicrostructureIndicator {
@@ -436,6 +470,7 @@ impl Indicator for BabLabMicrostructureIndicator {
 // 3. Lab Volatility Term Structure (build-A-bot src/lab/features.py)
 // =========================================================================
 
+/// Causal Rust port of `build-A-bot` `LabVolatilityTermStructureFeatures` (NATR ratio, Kaufman ER, Parkinson/CC ratio, vol-of-vol).
 pub struct BabVolTermStructureIndicator;
 
 impl Indicator for BabVolTermStructureIndicator {
@@ -541,6 +576,7 @@ impl Indicator for BabVolTermStructureIndicator {
             })
             .collect();
         let hl_mean = rolling_mean_opt(&hl_log_sq, er_w);
+        // Parkinson (1980) high-low range variance scaling constant `4 * ln(2)`.
         let parkinson_denom = 4.0 * 2.0_f64.ln();
 
         let mut vts_natr_ratio = vec![None; n];
@@ -552,6 +588,7 @@ impl Indicator for BabVolTermStructureIndicator {
             if let (Some(ns), Some(nl)) = (natr_short[i], natr_long[i]) {
                 vts_natr_ratio[i] = Some(ns / (nl + EPS));
             }
+            // Kaufman Efficiency Ratio: net directional displacement divided by total bar-by-bar path length (`0..=1`).
             if i >= er_w {
                 let net_disp = (bars[i].close - bars[i - er_w].close).abs();
                 let mut path_sum = 0.0;
@@ -621,6 +658,7 @@ impl Indicator for BabVolTermStructureIndicator {
 // 4. Lab Regime Autocorrelation & Variance Ratio (build-A-bot src/lab/features.py)
 // =========================================================================
 
+/// Causal Rust port of `build-A-bot` `LabRegimeAutocorrFeatures` (fast/slow return autocorr, `|return|` clustering, Lo-MacKinlay VR).
 pub struct BabRegimeAutocorrIndicator;
 
 impl Indicator for BabRegimeAutocorrIndicator {
@@ -700,6 +738,8 @@ impl Indicator for BabRegimeAutocorrIndicator {
         let ac_slow = rolling_lag1_corr_opt(&rets, slow_w);
         let ac_abs = rolling_lag1_corr_opt(&abs_rets, vol_w);
 
+        // Lo-MacKinlay Variance Ratio `VR(k) = Var(r_{t, t-k}) / (k * Var(r_1))`:
+        // `VR(k) == 1.0` under a random walk, `> 1.0` under positive serial momentum, and `< 1.0` under mean reversion.
         let mut ret_k = vec![None; n];
         for i in fast_w..n {
             let c1 = bars[i].close;

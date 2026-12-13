@@ -1,3 +1,16 @@
+//! Multi-period causal Exponential Moving Average (EMA) trend ribbon overlay.
+//!
+//! # Plain-English Role
+//! `ema_ribbon` plots a fan of `2..=8` stacked EMAs on top of price candles so traders and researchers
+//! can see multi-horizon trend alignment, momentum expansion, and moving-average compression at a glance,
+//! or reference individual ribbon lines by `series_index` inside DSL rules and feature exports.
+//!
+//! # Exact Mechanism
+//! Generates `count` arithmetically spaced periods `period_k = fast_period + k * period_step`
+//! (`k in 0..count`), evaluates each strictly causally via `compute_ema_series`, and assigns colors
+//! across a cool-cyan-to-warm-orange `RIBBON_PALETTE` with a thicker lead trace (`width = 2`) on the
+//! fastest EMA.
+
 use super::{
     compute_ema_series, param_i64, Indicator, IndicatorOutput, IndicatorPlacement, IndicatorPoint,
     IndicatorSeries, ParamSchema, ParamType, SeriesStyle,
@@ -6,8 +19,10 @@ use crate::vault::OhlcvBar;
 use anyhow::Result;
 use serde_json::{json, Value};
 
+/// Price-overlay indicator emitting a fan of `count` arithmetically spaced causal EMAs.
 pub struct EmaRibbonIndicator;
 
+/// 8-step cool-to-warm hex color gradient mapping fast (`idx = 0`) through slow (`idx = 7`) ribbon EMAs.
 const RIBBON_PALETTE: [&str; 8] = [
     "#38bdf8", "#60a5fa", "#818cf8", "#a78bfa", "#c084fc", "#e879f9", "#fb7185", "#fb923c",
 ];
@@ -80,6 +95,7 @@ impl Indicator for EmaRibbonIndicator {
         let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
         let mut series = Vec::with_capacity(count);
 
+        // Build each ribbon strand in ascending period order (`fast`, `fast + step`, ...).
         for idx in 0..count {
             let period = fast + idx * step;
             let vals = compute_ema_series(&closes, period);

@@ -1,3 +1,19 @@
+//! Integration and adversarial regression test suite for `pyrite-core`.
+//!
+//! Plain-English Summary:
+//!   Verifies Pyrite's pure-Rust quantitative engine end-to-end against both synthetic
+//!   blinding fixtures and the 13 real `build-A-bot` market vaults on disk:
+//!     - Bailey & López de Prado Deflated Sharpe Ratio (DSR) and 8-block CSCV PBO parity
+//!       against Python reference trials (`Trial #118` ETF risk parity, `Trial #248` Crypto TSMOM).
+//!     - Hard In-Sample (IS) date ceiling truncation by default and mandatory `oos_audit.log`
+//!       recording on explicit OOS-1 / OOS-2 override.
+//!     - Polars lazy OHLCV loading and timeframe resampling (`5m` -> `1d` / `1w` / `1M`).
+//!     - Strict prefix causality (`0..cut` vs full series) across all 167 registered indicators
+//!       (5 core + 4 `build-A-bot` features + 158 native C TA-Lib indicators) and all 8 strategies.
+//!     - JSON Rule DSL preset compilation, trade generation, and peak-to-trough drawdown ranking.
+//!     - Phase 2 IS feature Parquet export, SHA-256 manifest tamper detection, loud malformed-date
+//!       rejection, and 60% cutoff round-trip across all 13 vaults including `intraday_equities_5m`.
+
 use chrono::NaiveDate;
 use polars::prelude::*;
 use pyrite_core::artifacts::{list_artifacts, load_artifact};
@@ -21,6 +37,8 @@ use std::fs::File;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
+/// Build an isolated test `PyriteConfig` backed by a self-cleaning `TempDir` for scratch/DB/audit
+/// outputs while pointing read-only at the real local `build-A-bot` and OOS vault directories.
 fn real_config() -> (TempDir, PyriteConfig) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
@@ -37,6 +55,8 @@ fn real_config() -> (TempDir, PyriteConfig) {
     (tmp, cfg)
 }
 
+/// Verify Gaussian `norm_ppf` / `norm_cdf` round-trip accuracy (`< 1e-13`), DSR reference parity
+/// against `build-A-bot` Trial #118, and 8-block symmetric CSCV PBO boundary cases (`0.5` & `0.0`).
 #[test]
 fn test_dsr_and_pbo_match_python_reference() {
     // Check norm_ppf / norm_cdf roundtrip to < 1e-13
@@ -85,6 +105,10 @@ fn test_dsr_and_pbo_match_python_reference() {
     );
 }
 
+/// Build a 3-tier (`is_data`, `oos_1`, `oos_2`) synthetic Parquet vault and prove:
+/// 1. Default queries requesting post-IS dates hard-truncate at the IS ceiling with 0 audit entries.
+/// 2. `allow_oos: false` overrides fail loudly.
+/// 3. Explicit `allow_oos: true` overrides return OOS-1 bars and append to `oos_audit.log`.
 #[test]
 fn test_synthetic_vault_is_blinding_and_oos_audit_log() {
     let tmp = TempDir::new().unwrap();
@@ -239,6 +263,9 @@ fn test_synthetic_vault_is_blinding_and_oos_audit_log() {
     assert!(audit_text.contains("synthetic unit test audit verification"));
 }
 
+/// Verify discovery of >=12 real vaults on disk, IS ceiling clamping on `multi_asset_etf_daily_20y_v1`
+/// (`2020-07-14`, 3,339 SPY daily bars) and `crypto_perp_daily_6y_v1`, plus Polars weekly/monthly
+/// OHLCV aggregation invariants (`high >= max(open, close)` and `low <= min(open, close)`).
 #[test]
 fn test_real_vaults_loading_and_polars_resampling() {
     let (_tmp, cfg) = real_config();
@@ -312,6 +339,9 @@ fn test_real_vaults_loading_and_polars_resampling() {
     assert_eq!(cry_1d.bars.len(), 1414);
 }
 
+/// Stack 6 simultaneous indicator instances (`ema_ribbon`, `atr_bands`, two `rsi` periods,
+/// `vol_regime`, `vwap_anchored`) and assert zero lookahead drift (`< 1e-12`) between a
+/// 350-bar prefix and the full 3,339-bar SPY series.
 #[test]
 fn test_five_indicators_stack_and_prefix_causality() {
     let (_tmp, cfg) = real_config();
@@ -397,6 +427,9 @@ fn test_five_indicators_stack_and_prefix_causality() {
     }
 }
 
+/// Verify bit-accurate Sharpe, Max Drawdown, and Total Return parity against `build-A-bot`'s
+/// Python reference trial ledger (`Trial #118` ETF vol-managed risk parity and `Trial #248`
+/// Crypto vol-managed TSMOM), plus read-only legacy artifact loading (`ledger:118`).
 #[test]
 fn test_reference_strategies_match_build_a_bot_trial_ledger() {
     let (_tmp, cfg) = real_config();
@@ -491,6 +524,9 @@ fn test_reference_strategies_match_build_a_bot_trial_ledger() {
     assert!(!loaded.equity_curve.is_empty());
 }
 
+/// Exhaustively verify every single one of the 167 registered indicators for strict prefix
+/// causality (`250`-bar prefix vs `400`-bar slice) and run all 5 concrete single-symbol
+/// strategies through the full 7-gate falsification suite.
 #[test]
 fn test_all_talib_and_bab_indicators_and_concrete_strategies() {
     let (_tmp, cfg) = real_config();
@@ -607,6 +643,8 @@ fn test_all_talib_and_bab_indicators_and_concrete_strategies() {
     }
 }
 
+/// Compile and execute all built-in JSON Rule DSL strategy presets, confirming zero prefix
+/// causality leakage, non-zero trade execution, and descending peak-to-trough drawdown events.
 #[test]
 fn test_dsl_strategy_presets_causality_and_drawdown_events() {
     let (_tmp, cfg) = real_config();
@@ -652,6 +690,9 @@ fn test_dsl_strategy_presets_causality_and_drawdown_events() {
     }
 }
 
+/// Submit external ML signals containing a deliberate post-IS (`2025`) timestamp and confirm
+/// Pyrite strips future points at the IS ceiling (`2020-07-14`), flags direct un-canaried
+/// submissions as `UNVERIFIED_NO_RUNNER`, and extracts ML fold boundaries + confidence curves.
 #[test]
 fn test_external_experiment_is_blinding_and_evaluation() {
     let (_tmp, cfg) = real_config();
@@ -725,6 +766,9 @@ fn test_external_experiment_is_blinding_and_evaluation() {
     assert!(!res.ml_confidence_curve.is_empty());
 }
 
+/// Verify Phase 2A IS feature Parquet export clamping (`2025-12-31` -> `2020-07-14`),
+/// historical cutoff truncation (`<= 2015-01-01`), SHA-256 manifest verification, and
+/// `weights.parquet` round-trip + prefix drift detection.
 #[test]
 fn test_phase2a_feature_export_is_clamping_and_parquet_roundtrip() {
     let (_tmp, cfg) = real_config();
@@ -835,6 +879,11 @@ fn test_phase2a_feature_export_is_clamping_and_parquet_roundtrip() {
     assert!((diff_leak - 0.25).abs() < 1e-12);
 }
 
+/// Adversarial regression test (`B2`, `W7`):
+/// 1. Exercises 60% IS `date_str` and `cutoff_sec` export truncation across all 13 vaults
+///    (specifically covering `"YYYY-MM-DD HH:MM"` timestamps on `intraday_equities_5m`).
+/// 2. Asserts unparseable `start_date`, `end_date`, and `cutoff_date` strings fail loudly.
+/// 3. Flips 1 byte in an exported Parquet file and confirms `verify_export_manifest` rejects it.
 #[test]
 fn test_adversarial_b2_w7_all_13_vaults_cutoff_and_manifest_tamper() {
     assert!(is_loopback_bind_addr("127.0.0.1:8788"));

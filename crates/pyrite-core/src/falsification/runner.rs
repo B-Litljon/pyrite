@@ -1,3 +1,34 @@
+//! Realistic open-to-open portfolio/symbol simulation and 7-gate falsification scorecard orchestrator.
+//!
+//! # Plain-English Role
+//! `runner` is the final judge in `pyrite-core`. Whether a strategy comes from one of the 8 built-in
+//! Rust strategies, a custom JSON DSL specification, or an external ML `weights.parquet` submission,
+//! `runner` simulates it strictly inside the vault's in-sample (IS) ceiling using realistic next-bar
+//! open-to-open fills and drifted-weight turnover costs, subjects it to `2x` friction + delay torture,
+//! `+/-15%` parameter perturbations, 60%-cutpoint prefix causality checks (or Truncated-Prefix Canary
+//! verdicts for external ML models), 8-block symmetric CSCV PBO, and empirical-trial-variance DSR,
+//! and grades all **7 kill gates** to issue `"SURVIVED_IS_GATES"` or `"FALSIFIED_IS"`.
+//!
+//! # Exact Mechanism
+//! 1. **Next-Open Execution & Drifted Turnover (`simulate_panel_portfolio`, `simulate_single_symbol`)**:
+//!    A signal `w[t]` formed at bar `t` close executes from `open[t + 1 + delay]` to `open[t + 2 + delay]`
+//!    (requiring `t_len > warmup + delay + 7` and bounding the loop at `m_exec = t_len - 2 - delay`).
+//!    Between rebalances, passive price moves drift asset weights via `w_cur[j] * (1 + r_j) / (1 + r_gross)`,
+//!    so turnover `tau = sum_j |w_cur[j] - w_prev_drifted[j]|` charges `effective_cost_bps` strictly on
+//!    actual trading rather than passive buy-and-hold appreciation. Zero-cost runs are rejected.
+//! 2. **The 7 Kill Gates (`build_scorecard`)**:
+//!    - `causality`: Prefix Causality Invariance (`max |Delta w| <= 1e-12` at a 60% prefix truncation
+//!      for native/DSL strategies; overridden by `CanaryAuditReport` tolerance `1e-6` for external ML).
+//!    - `dsr`: Bailey & López de Prado Deflated Sharpe Ratio (`>= 0.95`) accounting for all historical
+//!      selection trials recorded on the target vault.
+//!    - `pbo`: 8-block symmetric CSCV Probability of Backtest Overfitting (`<= 0.25`).
+//!    - `friction_2x`: Minimum annualized Sharpe under `2x` slippage + `2x` commission across both
+//!      `delay = 0` and `delay = 1` bar latency (`>= 0.50`).
+//!    - `perturbation`: Median annualized Sharpe across `+/-15%` neighborhood parameter perturbations (`> 0.0`).
+//!    - `max_drawdown`: Peak-to-trough maximum drawdown ceiling (`<= 25.0%`).
+//!    - `regime_concentration`: Maximum 4-block calendar profit share (`<= 0.60`).
+//!    Every single gate must pass (`passed_gates == 7`) for `verdict == "SURVIVED_IS_GATES"`.
+
 use crate::falsification::canary::{load_weights_parquet, CanaryAuditReport};
 use crate::falsification::drawdowns::{detect_drawdown_events, DrawdownEvent};
 use crate::falsification::stats::{
@@ -17,196 +48,321 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
+/// Single `(timestamp_sec, scalar_value)` point used for equity, underwater drawdown, and ML confidence curves.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimeValuePoint {
+    /// Bar timestamp in UTC Unix epoch seconds.
     pub time: i64,
+    /// Scalar curve value (e.g. `1.24` equity multiple or `-8.5` drawdown percentage).
     pub value: f64,
 }
 
+/// Chart annotation marker rendered on Lightweight Charts when a position opens, flips, trims, or exits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TradeMarker {
+    /// Execution bar timestamp in UTC Unix epoch seconds (`open[t + 1 + delay]`).
     pub time: i64,
+    /// Vertical anchor relative to the candle (`"belowBar"` or `"aboveBar"`).
     pub position: String, // "belowBar" | "aboveBar"
+    /// Hex color string (`"#10b981"` buy, `"#ef4444"` sell/short/trim, `"#f59e0b"` flat exit).
     pub color: String,
+    /// Marker glyph (`"arrowUp"`, `"arrowDown"`, or `"circle"`).
     pub shape: String, // "arrowUp" | "arrowDown" | "circle"
+    /// Short callout text rendered beside the marker.
     pub text: String,
+    /// Normalized action label (`"BUY"`, `"SELL"`, `"TRIM"`, `"SHORT"`, or `"EXIT"`).
     pub side: String, // "BUY" | "SELL" | "TRIM" | "SHORT" | "EXIT"
+    /// Resulting post-trade target portfolio weight on the instrument.
     pub weight: f64,
 }
 
+/// Graded result for one individual falsification kill gate inside a `KillGateScorecard`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KillGateCheck {
+    /// Machine-stable gate identifier (`"causality"`, `"dsr"`, `"pbo"`, `"friction_2x"`, `"perturbation"`, `"max_drawdown"`, `"regime_concentration"`).
     pub gate_id: String,
+    /// Human-readable gate name displayed in the scorecard UI.
     pub label: String,
+    /// Measured metric value from the simulation or audit (`-1.0` sentinel if unverified).
     pub observed: f64,
+    /// Required pass/fail boundary value.
     pub threshold: f64,
+    /// Relational direction required to pass (`">="`, `"<="`, or `">"`).
     pub comparator: String, // ">=" | "<=" | ">"
+    /// `true` if `observed` satisfied `comparator threshold`.
     pub passed: bool,
+    /// Formatted diagnostic summary explaining the measurement.
     pub detail: String,
 }
 
+/// Comprehensive statistical falsification scorecard and 7-gate verdict for an IS evaluation run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KillGateScorecard {
+    /// Overall falsification verdict (`"SURVIVED_IS_GATES"` iff `passed_gates == total_gates`, else `"FALSIFIED_IS"`).
     pub verdict: String, // "SURVIVED_IS_GATES" | "FALSIFIED_IS"
+    /// Count of individual gates in `gates` with `passed == true`.
     pub passed_gates: usize,
+    /// Total number of evaluated gates (`7` for live runs, `5` for reconstructed legacy artifacts).
     pub total_gates: usize,
+    /// Number of evaluated out-of-warmup return observations (`k_len`).
     pub n_obs: usize,
+    /// Inferred observation frequency per year (`252.0`, `365.0`, or intraday multiple).
     pub periods_per_year: f64,
+    /// Unannualized per-bar Sharpe ratio (`mean / std_ddof1`).
     pub sr_per_obs: f64,
+    /// Annualized Sharpe ratio (`sr_per_obs * sqrt(periods_per_year)`).
     pub sr_annualized: f64,
+    /// Biased sample skewness of net returns.
     pub skew: f64,
+    /// Biased Pearson kurtosis of net returns (`3.0` for Gaussian).
     pub kurt: f64,
+    /// Compounded net total return fraction (`eq_final - 1.0`) after transaction costs.
     pub total_return: f64,
+    /// Peak-to-trough maximum drawdown fraction (`0.0..=1.0`).
     pub max_drawdown: f64,
+    /// Total count of discrete target-weight changes (`|Delta w| > 1e-4`) across the run.
     pub trade_count: usize,
+    /// Mean per-bar one-way portfolio turnover (`sum_j |w_cur - w_drifted|`).
     pub mean_turnover: f64,
+    /// Maximum fraction of positive cumulative gains earned in a single 4-block calendar era.
     pub max_regime_concentration: f64,
+    /// Worst-case annualized Sharpe under `2x` friction across `delay = 0` and `delay = 1`.
     pub min_2x_friction_sharpe_ann: f64,
+    /// Median annualized Sharpe across `+/-15%` neighborhood parameter perturbations.
     pub median_perturbation_sharpe_ann: f64,
+    /// Bailey & López de Prado Deflated Sharpe Ratio probability (`0.0..=1.0`).
     pub dsr: f64,
+    /// Total number of historical + current selection trials penalized inside `dsr` and `hlz_haircut_sr`.
     pub dsr_n_trials: usize,
+    /// Combinatorially Symmetric Cross-Validation Probability of Backtest Overfitting (`0.0..=1.0`).
     pub pbo: f64,
+    /// Annualized Harvey, Liu & Zhu (2016) multiple-testing haircut Sharpe ratio.
     pub hlz_haircut_sr: f64,
+    /// Maximum weight discrepancy `max |w_full - w_trunc|` observed during prefix causality verification.
     pub causality_prefix_max_diff: f64,
+    /// Ordered breakdown of individual kill-gate checks.
     pub gates: Vec<KillGateCheck>,
 }
 
+/// Request payload for running Pyrite's full native or DSL falsification suite on an IS vault.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FalsificationRunRequest {
+    /// Target vault `dataset_id`.
     pub vault_id: String,
+    /// Focus ticker symbol (used directly for `SingleSymbol` strategies, or for chart trade markers on `MultiAssetVault` runs).
     pub symbol: String,
+    /// Target timeframe string (`"5m"`, `"15m"`, `"1h"`, `"4h"`, `"1d"`, `"1w"`, `"1mo"`); defaults to `"1d"`.
     #[serde(default = "default_tf")]
     pub timeframe: String,
+    /// Registered `Strategy` or compiled DSL strategy identifier.
     pub strategy_id: String,
+    /// Optional JSON parameter overrides validated/clamped by the strategy's `ParamSchema`.
     #[serde(default)]
     pub params: Value,
+    /// Optional override for one-way slippage in basis points.
     #[serde(default)]
     pub slippage_bps: Option<f64>,
+    /// Optional override for one-way commission in basis points.
     #[serde(default)]
     pub commission_bps: Option<f64>,
+    /// Optional walk-forward fold count (`clamped to 2..=8`; defaults to `4`).
     #[serde(default)]
     pub n_folds: Option<usize>,
+    /// Optional pre-registered hypothesis ledger ID linked to this trial.
     #[serde(default)]
     pub hypothesis_id: Option<String>,
 }
 
+/// Default simulation timeframe (`"1d"`).
 fn default_tf() -> String {
     "1d".to_string()
 }
 
+/// Complete output bundle produced by a native, DSL, or external ML falsification evaluation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FalsificationRunResult {
+    /// Unique timestamped run identifier (`run_<strategy>_<ms>` or `ext_run_<ms>`).
     pub run_id: String,
+    /// Evaluated vault `dataset_id`.
     pub vault_id: String,
+    /// Evaluated (or focus) ticker symbol.
     pub symbol: String,
+    /// Effective bar timeframe string.
     pub timeframe: String,
+    /// Strategy identifier.
     pub strategy_id: String,
+    /// Human-readable strategy title.
     pub strategy_name: String,
+    /// Enforced in-sample cutoff date (`<YYYY-MM-DD>`) beyond which no bars were read.
     pub is_cutoff: String,
+    /// Effective JSON parameter payload recorded for provenance.
     pub params: Value,
+    /// Effective baseline `FrictionConfig` applied during simulation.
     pub friction: FrictionConfig,
+    /// Graded 7-gate falsification scorecard.
     pub scorecard: KillGateScorecard,
+    /// Purged expanding-window walk-forward fold results.
     pub walk_forward_folds: Vec<WalkForwardFold>,
+    /// 4-block chronological calendar regime breakdown.
     pub regime_blocks: Vec<RegimeBlock>,
+    /// Net-of-cost compounded equity curve (`1.0` initial capital).
     pub equity_curve: Vec<TimeValuePoint>,
+    /// Underwater percentage drawdown curve (`<= 0.0`).
     pub drawdown_curve: Vec<TimeValuePoint>,
+    /// Chronological execution markers rendered on the price chart.
     pub trade_markers: Vec<TradeMarker>,
+    /// Top 6 most severe peak-to-trough drawdown episodes (enriched with ML drivers when available).
     #[serde(default)]
     pub drawdown_events: Vec<DrawdownEvent>,
+    /// Optional linked hypothesis ID in Pyrite's unified trial ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hypothesis_id: Option<String>,
+    /// Optional Truncated-Prefix Canary causality report for external ML submissions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canary_audit: Option<CanaryAuditReport>,
+    /// Vertical chart markers showing where an external walk-forward ML runner transitioned to a new `fold_id`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ml_fold_boundaries: Vec<FoldRetrainMarker>,
+    /// Optional model confidence / raw probability trace aligned to IS bars.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ml_confidence_curve: Vec<TimeValuePoint>,
 }
 
+/// Single feature attribution entry (e.g. SHAP contribution) attached to an external ML prediction or drawdown autopsy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureDriver {
+    /// Feature column name (e.g. `"feat__rsi14__rsi_14"`).
     pub feature: String,
+    /// Signed attribution magnitude toward the emitted signal on that bar.
     pub contribution: f64,
 }
 
+/// Chart boundary marker recording the first bar of a new walk-forward retrain `fold_id` in an external ML submission.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FoldRetrainMarker {
+    /// Bar timestamp in UTC Unix epoch seconds.
     pub time: i64,
+    /// Formatted bar timestamp string.
     pub date_str: String,
+    /// Walk-forward fold identifier reported by the external ML runner.
     pub fold_id: i32,
 }
 
+/// Timestamped target weight and optional diagnostic metadata emitted by an external ML model for one bar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalSignalPoint {
+    /// Bar timestamp in UTC Unix epoch seconds (matching exported `time` column).
     pub time: i64,
+    /// Target portfolio weight (`-1.0..=1.0`; clamped to `0.0..=1.0` unless `allow_short == true`).
     pub weight: f64,
+    /// Optional walk-forward retrain fold identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold_id: Option<i32>,
+    /// Optional uncalibrated directional probability output by the classifier/regressor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_prob: Option<f64>,
+    /// Optional model confidence / meta-labeling conviction score.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
+    /// Optional top feature attributions (e.g. Top-5 SHAP drivers) explaining this bar's prediction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_drivers: Vec<FeatureDriver>,
 }
 
+/// Submission payload for evaluating externally generated ML signals or a `weights.parquet` file inside Pyrite's IS kill gates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalExperimentRequest {
+    /// Human-readable experiment title.
     pub title: String,
+    /// Target vault `dataset_id` against whose IS bars the weights are aligned and simulated.
     pub vault_id: String,
+    /// Target instrument symbol.
     pub symbol: String,
+    /// Bar timeframe string (defaults to `"1d"`).
     #[serde(default = "default_tf")]
     pub timeframe: String,
+    /// Inline JSON signal points (used when `weights_parquet_path` is omitted).
     #[serde(default)]
     pub signals: Vec<ExternalSignalPoint>,
+    /// Optional filesystem path to a canonical `weights.parquet` file produced by an external CLI runner.
     #[serde(default)]
     pub weights_parquet_path: Option<String>,
+    /// Optional hypothesis ledger identifier.
     #[serde(default)]
     pub hypothesis_id: Option<String>,
+    /// One-way slippage in basis points (defaults to `3.0` bps).
     #[serde(default = "default_ext_slip")]
     pub slippage_bps: f64,
+    /// One-way commission in basis points (defaults to `1.0` bps).
     #[serde(default = "default_ext_comm")]
     pub commission_bps: f64,
+    /// Whether negative short weights in `[-1.0, 0.0)` are honoured or clamped to `0.0`.
     #[serde(default)]
     pub allow_short: bool,
+    /// Number of walk-forward evaluation folds (`2..=8`, defaults to `4`).
     #[serde(default = "default_ext_folds")]
     pub n_folds: usize,
+    /// Free-form experiment notes stored with run metadata.
     #[serde(default)]
     pub notes: String,
 }
 
+/// Default external experiment one-way slippage (`3.0` bps).
 fn default_ext_slip() -> f64 {
     3.0
 }
+/// Default external experiment one-way commission (`1.0` bps).
 fn default_ext_comm() -> f64 {
     1.0
 }
+/// Default external experiment walk-forward fold count (`4`).
 fn default_ext_folds() -> usize {
     4
 }
 
+/// Raw numerical time series and moment statistics produced by a single portfolio or single-symbol simulation pass.
 #[derive(Debug, Clone)]
 pub struct SimulationOutput {
+    /// Number of evaluated post-warmup return bars (`k_len`).
     pub n_obs: usize,
+    /// Annualization factor (`252.0`, `365.0`, or intraday multiple).
     pub periods_per_year: f64,
+    /// Per-observation unannualized Sharpe ratio (`mean / std_ddof1`).
     pub sr_per_obs: f64,
+    /// Annualized Sharpe ratio (`sr_per_obs * sqrt(periods_per_year)`).
     pub sr_ann: f64,
+    /// Biased sample skewness of `net_returns`.
     pub skew: f64,
+    /// Biased Pearson kurtosis of `net_returns`.
     pub kurt: f64,
+    /// Compounded net total return fraction (`eq_final - 1.0`).
     pub total_return: f64,
+    /// Peak-to-trough maximum drawdown fraction (`0.0..=1.0`).
     pub max_drawdown: f64,
+    /// Count of discrete target-weight adjustments (`|Delta w| > 1e-4`).
     pub trade_count: usize,
+    /// Average per-bar one-way turnover after accounting for passive weight drift.
     pub mean_turnover: f64,
+    /// 4-block calendar regime profit concentration (`0.25..=1.0`).
     pub regime_concentration: f64,
+    /// Length-`n_obs` net simple period returns after transaction costs.
     pub net_returns: Vec<f64>,
+    /// Length-`n_obs` net log period returns `ln(1 + r_net)` (fed into CSCV PBO).
     pub log_returns: Vec<f64>,
+    /// Execution timestamps in UTC Unix epoch seconds aligned with `net_returns`.
     pub eval_dates_sec: Vec<i64>,
+    /// Formatted date strings aligned with `net_returns`.
     pub eval_date_labels: Vec<String>,
+    /// Compounded equity curve starting from `1.0`.
     pub equity_curve: Vec<TimeValuePoint>,
+    /// Underwater percentage drawdown curve (`<= 0.0`).
     pub drawdown_curve: Vec<TimeValuePoint>,
+    /// Sampled chart trade markers (capped at `180` on ultra-high-turnover panels for UI legibility).
     pub trade_markers: Vec<TradeMarker>,
 }
 
+/// Clamp per-asset weights, strip shorts when disallowed, enforce `max_gross_leverage`, and hold targets across `rebalance_cadence_bars`.
+///
 /// Exact port of `build-A-bot/src/lab/falsification.py:project_portfolio_weights` for long_only / directional.
 pub fn project_weights(raw_weights: &[Vec<f64>], meta: &StrategySpecMeta) -> Vec<Vec<f64>> {
     let t_len = raw_weights.len();
@@ -258,6 +414,8 @@ pub fn project_weights(raw_weights: &[Vec<f64>], meta: &StrategySpecMeta) -> Vec
     proj
 }
 
+/// Simulate a cross-sectional `T x N` target-weight matrix on `panel` with next-open (`open[t + 1 + delay] -> open[t + 2 + delay]`) fills and drifted-weight turnover costs.
+///
 /// Exact port of `build-A-bot/src/lab/falsification.py:_simulate_blinded_portfolio`.
 pub fn simulate_panel_portfolio(
     panel: &VaultPanel,
@@ -277,6 +435,7 @@ pub fn simulate_panel_portfolio(
             "Insufficient IS bars ({t_len}) for warmup={warmup} and delay={delay}"
         ));
     }
+    // `m_exec = t_len - 2 - delay` guarantees `t + 2 + delay <= t_len - 1` for every `t < m_exec`.
     let m_exec = t_len - 2 - delay;
     let k_len = m_exec - warmup;
 
@@ -369,6 +528,7 @@ pub fn simulate_panel_portfolio(
         turnovers[k] = tau;
         r_net[k] = r_gross - tau * cost_rate;
 
+        // Drift end-of-period portfolio weights by realized asset returns so holding an unchanged position incurs zero phantom turnover.
         let denom = 1.0 + r_gross;
         if denom > 1e-9 {
             for j in 0..n_len {
@@ -447,6 +607,7 @@ pub fn simulate_panel_portfolio(
     })
 }
 
+/// Simulate a single-instrument target-weight series `raw_weights` causally with next-open (`open[t + 1 + delay] -> open[t + 2 + delay]`) fills and drifted turnover costs.
 pub fn simulate_single_symbol(
     bars: &[OhlcvBar],
     raw_weights: &[f64],
@@ -583,6 +744,7 @@ pub fn simulate_single_symbol(
     })
 }
 
+/// Look up `req.strategy_id` in `strategy_registry` and execute the full 7-gate IS falsification suite.
 pub fn run_falsification_suite(
     vault_engine: &VaultEngine,
     strategy_registry: &StrategyRegistry,
@@ -595,6 +757,7 @@ pub fn run_falsification_suite(
     run_falsification_with_strategy(vault_engine, strategy.as_ref(), vault_root, req)
 }
 
+/// Run the full 7-gate IS falsification suite against an arbitrary `&dyn Strategy` (such as a compiled `DslCompiledStrategy`), reading historical trial counts from `vault_root`.
 pub fn run_falsification_with_strategy(
     vault_engine: &VaultEngine,
     strategy: &dyn Strategy,
@@ -604,6 +767,7 @@ pub fn run_falsification_with_strategy(
     run_falsification_with_strategy_and_history(vault_engine, strategy, vault_root, req, None)
 }
 
+/// Run the full 7-gate IS falsification suite against `strategy`, accepting an explicit slice of historical vault per-observation Sharpe ratios (`historical_vault_srs`) for unified DSR accounting.
 pub fn run_falsification_with_strategy_and_history(
     vault_engine: &VaultEngine,
     strategy: &dyn Strategy,
@@ -857,6 +1021,10 @@ pub fn evaluate_external_experiment(
     evaluate_external_experiment_with_options(vault_engine, vault_root, req, None, None)
 }
 
+/// Evaluate external ML signals or `weights.parquet` with optional unified-ledger `historical_vault_srs` and a pre-executed `CanaryAuditReport`.
+///
+/// When `canary_audit` is `None`, defaults to `CanaryAuditReport::unverified_no_runner()`, causing the
+/// `causality` kill gate to fail closed until a reproducible CLI runner passes Truncated-Prefix Canary probes.
 pub fn evaluate_external_experiment_with_options(
     vault_engine: &VaultEngine,
     vault_root: &Path,
@@ -1142,6 +1310,7 @@ pub fn evaluate_external_experiment_with_options(
     })
 }
 
+/// Verify causal prefix invariance for a `MultiAssetVault` strategy by truncating `panel` at 60% of `T` and measuring `max_{t < cut, j} |w_full[t][j] - w_trunc[t][j]|`.
 fn check_panel_prefix_causality(
     strategy: &dyn Strategy,
     panel: &VaultPanel,
@@ -1186,6 +1355,7 @@ fn check_panel_prefix_causality(
     Ok(max_diff)
 }
 
+/// Verify causal prefix invariance for a `SingleSymbol` strategy by truncating `bars` at 60% of `T` and measuring `max_{t < cut} |w_full[t] - w_trunc[t]|`.
 fn check_symbol_prefix_causality(
     strategy: &dyn Strategy,
     bars: &[OhlcvBar],
@@ -1207,6 +1377,7 @@ fn check_symbol_prefix_causality(
     Ok(max_diff)
 }
 
+/// Read deduplicated `baseline_selection` per-observation Sharpe ratios for `dataset_id` from a read-only `trial_ledger.sqlite3` database.
 fn read_ledger_selection_srs(vault_root: &Path, dataset_id: &str) -> Vec<f64> {
     let db_path = vault_root.join("trial_ledger.sqlite3");
     if !db_path.is_file() {
@@ -1231,6 +1402,7 @@ fn read_ledger_selection_srs(vault_root: &Path, dataset_id: &str) -> Vec<f64> {
     rows.filter_map(|r| r.ok()).filter(|v| v.is_finite()).collect()
 }
 
+/// Grade all 7 Pyrite kill gates (`causality`, `dsr`, `pbo`, `friction_2x`, `perturbation`, `max_drawdown`, `regime_concentration`) into a `KillGateScorecard`.
 #[allow(clippy::too_many_arguments)]
 fn build_scorecard(
     sim: &SimulationOutput,

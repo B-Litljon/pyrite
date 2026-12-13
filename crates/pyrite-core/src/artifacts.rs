@@ -1,3 +1,25 @@
+//! Read-only discovery and hydration of JSON experiments and legacy `build-A-bot` SQLite/Parquet artifacts.
+//!
+//! # Plain-English Role
+//! Pyrite is not starting from a blank slate—hundreds of falsification trials, standardized JSON
+//! experiment exports, and legacy M15/daily Parquet trade ledgers already exist from `build-A-bot`
+//! research campaigns. This module lets researchers browse and inspect all of those historical runs
+//! inside the same UI scorecard, walk-forward table, regime breakdown, and drawdown autopsy view
+//! without mutating any legacy database or risking out-of-sample leakage.
+//!
+//! # Exact Mechanism
+//! 1. **Cataloging (`list_artifacts`)**: Aggregates entries from three read-only sources:
+//!    - `exp:<filename>`: Standardized JSON run files inside `config.experiments_dir`.
+//!    - `ledger:<trial_id>`: Top 40 `baseline_selection` trials from `vault_root/trial_ledger.sqlite3`
+//!      opened strictly with `SQLITE_OPEN_READ_ONLY`.
+//!    - `bab_pq:*`: Legacy `build-A-bot` Parquet caches (`reprice_trades.parquet` and
+//!      `behavior_ledger_shipped200x63.parquet`) when present on disk.
+//! 2. **Hydration (`load_artifact`)**: Routes by ID prefix, sanitizes `exp:` filenames via
+//!    `Path::file_name` to block directory traversal, filters standard JSON equity/trade timestamps
+//!    to `<= is_cutoff_sec`, reconstructs SQLite ledger curves from `log_returns_json` alongside
+//!    deduplicated dataset-wide selection Sharpe ratios for exact DSR computation, and grades 5 core
+//!    artifact kill gates (`dsr`, `pbo`, `friction_2x`, `max_drawdown`, `regime_concentration`).
+
 use crate::config::PyriteConfig;
 use crate::falsification::drawdowns::{detect_drawdown_events, DrawdownEvent};
 use crate::falsification::runner::{
@@ -18,36 +40,60 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Lightweight catalog row summarizing a discoverable experiment or legacy `build-A-bot` artifact.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactCatalogEntry {
+    /// Prefixed artifact identifier (`"exp:<file>"`, `"ledger:<trial_id>"`, or `"bab_pq:<slug>"`).
     pub id: String,
+    /// Human-readable display title for the UI artifact picker.
     pub name: String,
+    /// Backing storage family (`"experiment_json"`, `"bab_trial_ledger"`, or `"bab_parquet"`).
     pub source_kind: String, // "experiment_json" | "bab_trial_ledger" | "bab_parquet"
+    /// Associated vault `dataset_id` for price chart alignment.
     pub vault_id: String,
+    /// Primary ticker symbol associated with the artifact (empty for multi-asset ledger trials).
     pub symbol: String,
+    /// Short summary string (run ID or headline Sharpe/Return/Drawdown metrics).
     pub detail: String,
+    /// Filesystem path of the underlying JSON, SQLite, or Parquet file.
     pub source_path: String,
 }
 
+/// Fully hydrated historical experiment or legacy artifact ready for scorecard and chart rendering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadedArtifact {
+    /// Prefixed artifact identifier matching `ArtifactCatalogEntry::id`.
     pub id: String,
+    /// Human-readable title of the loaded run.
     pub name: String,
+    /// Backing storage family (`"experiment_json"`, `"bab_trial_ledger"`, or `"bab_parquet"`).
     pub source_kind: String,
+    /// Resolved filesystem path from which the artifact was loaded.
     pub source_path: String,
+    /// Vault `dataset_id` associated with the run.
     pub vault_id: String,
+    /// Symbol ticker aligned with the run (resolved from vault metadata when needed).
     pub symbol: String,
+    /// Effective in-sample cutoff label (`<YYYY-MM-DD>`, `"IS"`, or `"LEGACY_ARTIFACT"`).
     pub is_cutoff: String,
+    /// Reconstructed kill-gate scorecard for the artifact's IS return series.
     pub scorecard: KillGateScorecard,
+    /// Expanding-window walk-forward test folds evaluated over the artifact's net returns.
     pub walk_forward_folds: Vec<WalkForwardFold>,
+    /// Chronological 4-block calendar regime decomposition.
     pub regime_blocks: Vec<RegimeBlock>,
+    /// Compounded equity curve starting near `1.0` (`TimeValuePoint` in UTC epoch seconds).
     pub equity_curve: Vec<TimeValuePoint>,
+    /// Underwater percentage drawdown curve (`<= 0.0`, e.g. `-12.5` for a 12.5% drawdown).
     pub drawdown_curve: Vec<TimeValuePoint>,
+    /// Chart execution markers (`BUY` / `SELL` / `TRIM`) clamped to the IS window.
     pub trade_markers: Vec<TradeMarker>,
+    /// Top peak-to-trough drawdown episodes extracted from `equity_curve`.
     #[serde(default)]
     pub drawdown_events: Vec<DrawdownEvent>,
 }
 
+/// On-disk JSON schema for standardized experiment artifacts stored under `experiments/`.
 #[derive(Debug, Clone, Deserialize)]
 struct StandardJsonArtifact {
     run_id: String,
@@ -72,6 +118,7 @@ struct StandardJsonArtifact {
     trades: Vec<JsonTradeRecord>,
 }
 
+/// Deserialized equity point inside a `StandardJsonArtifact`.
 #[derive(Debug, Clone, Deserialize)]
 struct JsonEquityPoint {
     time: Option<i64>,
@@ -79,6 +126,7 @@ struct JsonEquityPoint {
     equity: f64,
 }
 
+/// Deserialized trade execution marker inside a `StandardJsonArtifact`.
 #[derive(Debug, Clone, Deserialize)]
 struct JsonTradeRecord {
     time: Option<i64>,
@@ -90,6 +138,7 @@ struct JsonTradeRecord {
     label: Option<String>,
 }
 
+/// Scan `experiments/`, read-only `trial_ledger.sqlite3`, and legacy `build-A-bot` Parquet files to build the artifact catalog.
 pub fn list_artifacts(config: &PyriteConfig) -> Vec<ArtifactCatalogEntry> {
     let mut entries = Vec::new();
 
@@ -208,12 +257,14 @@ pub fn list_artifacts(config: &PyriteConfig) -> Vec<ArtifactCatalogEntry> {
     entries
 }
 
+/// Hydrate a cataloged artifact by prefixed ID (`exp:*`, `ledger:*`, or `bab_pq:*`) with IS-ceiling clamping.
 pub fn load_artifact(
     config: &PyriteConfig,
     vault_engine: &VaultEngine,
     artifact_id: &str,
 ) -> Result<LoadedArtifact> {
     if let Some(fname) = artifact_id.strip_prefix("exp:") {
+        // Strip any directory components so `exp:../...` cannot escape `experiments_dir`.
         let safe_name = Path::new(fname)
             .file_name()
             .and_then(|s| s.to_str())
@@ -246,6 +297,7 @@ pub fn load_artifact(
     Err(anyhow!("Unknown artifact id '{artifact_id}'"))
 }
 
+/// Load a standardized JSON experiment artifact, dropping any equity or trade points beyond the vault's IS cutoff.
 fn load_standard_json_artifact(
     path: &Path,
     vault_engine: &VaultEngine,
@@ -278,6 +330,7 @@ fn load_standard_json_artifact(
             .time
             .or_else(|| pt.date.as_deref().and_then(parse_date_to_ms_start).map(|m| m / 1000))
             .unwrap_or(0);
+        // Enforce hard IS blinding even if an external JSON file accidentally included post-cutoff points.
         if let Some(cut) = is_cutoff_sec {
             if sec > cut {
                 continue;
@@ -352,6 +405,8 @@ fn load_standard_json_artifact(
         None,
     );
 
+    // `net_returns` has length `equity_curve.len() - 1` (step returns between consecutive equity points),
+    // so align return timestamps to the ending point `[1..]` of each return interval.
     let ret_dates = if dates_sec.len() > 1 {
         &dates_sec[1..]
     } else {
@@ -387,6 +442,11 @@ fn load_standard_json_artifact(
     })
 }
 
+/// Reconstruct a `LoadedArtifact` from a read-only `build-A-bot` SQLite `trial_ledger.sqlite3` row.
+///
+/// Queries deduplicated `(signal_code_hash, params_hash)` selection trials on the same `dataset_id`
+/// to compute empirical trial variance and Bailey & López de Prado DSR, plus sibling `friction_torture`
+/// and `perturbation_audit` rows sharing the same `spec_hash`.
 fn load_ledger_trial_artifact(
     config: &PyriteConfig,
     vault_engine: &VaultEngine,
@@ -569,6 +629,7 @@ fn load_ledger_trial_artifact(
     })
 }
 
+/// Load legacy `build-A-bot` M15 reprice-band trade outcomes from Parquet into a `LoadedArtifact`.
 fn load_reprice_parquet_artifact(path: &Path) -> Result<LoadedArtifact> {
     let p_str = path
         .to_str()
@@ -678,6 +739,7 @@ fn load_reprice_parquet_artifact(path: &Path) -> Result<LoadedArtifact> {
     })
 }
 
+/// Load legacy `build-A-bot` `behavior_ledger_shipped200x63.parquet` macro decisions into a `LoadedArtifact`.
 fn load_behavior_ledger_parquet(path: &Path) -> Result<LoadedArtifact> {
     let p_str = path
         .to_str()
@@ -781,6 +843,7 @@ fn load_behavior_ledger_parquet(path: &Path) -> Result<LoadedArtifact> {
     })
 }
 
+/// Assemble a 5-gate `KillGateScorecard` (`dsr`, `pbo`, `friction_2x`, `max_drawdown`, `regime_concentration`) for a historical artifact.
 #[allow(clippy::too_many_arguments)]
 fn build_artifact_scorecard(
     net_returns: &[f64],

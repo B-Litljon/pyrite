@@ -1,3 +1,18 @@
+//! Integration, protocol, and adversarial security test suite for `pyrite-server`.
+//!
+//! Plain-English Summary:
+//!   Exercises Pyrite's Axum HTTP/WebSocket router, SQLite persistence layer, dual-transport
+//!   18-tool MCP server, subprocess runner sandbox, and Truncated-Prefix Canary pipeline:
+//!     - SQLite persistence across restarts for drawings, UI layouts, and strategy run summaries.
+//!     - Causal WebSocket bar-by-bar replay (zero future bars sent ahead of `cursor`, IS clamping).
+//!     - MCP JSON-RPC 2.0 `initialize`, `tools/list` (18 tools), custom DSL creation, falsification,
+//!       and IS-blinded Severe-Drop macro/news investigation with automatic chart note pinning.
+//!     - Phase 2 legacy `build-A-bot` DSR trial import, hypothesis budgets, and 2-probe (`60%`/`80%`)
+//!       Truncated-Prefix Canary catching lookahead drift (`FAILED_LEAKAGE`) vs passing causal runs.
+//!     - Adversarial hardening (`B1`, `W2`, `W3`, `W5`, `W6`): cross-origin `403 Forbidden` CSRF guard,
+//!       shell/traversal runner rejection, 4-way concurrent race against `trial_budget = 1` (`409 Conflict`),
+//!       `setpgid`/`killpg` timeout reaping of background grandchildren, and `SKIPPED_CHEAP_KILL` audits.
+
 use futures_util::{SinkExt, StreamExt};
 use pyrite_core::config::PyriteConfig;
 use pyrite_core::indicators::{IndicatorInstanceRequest, IndicatorRegistry};
@@ -12,6 +27,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
+/// Generate `n` deterministic synthetic daily OHLCV bars for unit-testing replay state transitions.
 fn make_bars(n: usize) -> Vec<OhlcvBar> {
     (0..n)
         .map(|i| {
@@ -30,6 +46,8 @@ fn make_bars(n: usize) -> Vec<OhlcvBar> {
         .collect()
 }
 
+/// Verify SQLite persistence across database re-opens for interactive chart drawings,
+/// saved workspace layouts, and cached strategy run summaries.
 #[test]
 fn test_sqlite_drawings_layouts_and_runs_persistence() {
     let tmp = TempDir::new().unwrap();
@@ -102,6 +120,8 @@ fn test_sqlite_drawings_layouts_and_runs_persistence() {
     assert_eq!(runs[0].run_id, "run_1");
 }
 
+/// Verify in-memory `ReplaySessionState` never leaks bars beyond `cursor` on `snapshot`,
+/// reveals strictly 1 bar per `step_forward`, and clamps future `seek_date` calls to the last IS bar.
 #[test]
 fn test_replay_state_machine_strict_causality() {
     let bars = make_bars(100);
@@ -161,6 +181,8 @@ fn test_replay_state_machine_strict_causality() {
     assert!(sess.step_forward(&ind_reg).is_none());
 }
 
+/// Spin up a live Axum WebSocket listener on an ephemeral loopback port and verify causal
+/// `init`, `step`, and post-IS `seek_date` clamping against real `SPY` daily vault bars.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_live_websocket_causal_replay_over_axum() {
     let tmp = TempDir::new().unwrap();
@@ -263,6 +285,9 @@ async fn test_live_websocket_causal_replay_over_axum() {
     srv.abort();
 }
 
+/// Exercise Pyrite's JSON-RPC 2.0 MCP server end-to-end: list all 18 tools, save and run a
+/// custom DSL strategy, fetch worst drawdowns, run `investigate_drop_news` on the `2020-03-16`
+/// COVID Fed shock (verifying SQLite chart note pinning), and confirm OOS dates are blocked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_mcp_protocol_dsl_external_experiment_and_drop_investigation() {
     let tmp = TempDir::new().unwrap();
@@ -448,6 +473,11 @@ async fn test_mcp_protocol_dsl_external_experiment_and_drop_investigation() {
     assert_eq!(oos_inv.result.unwrap()["isError"], true);
 }
 
+/// Verify Phase 2 end-to-end over MCP using pure-POSIX shell CLI fixtures (zero Python dependency):
+/// 1. Legacy `build-A-bot` baseline selection trials (`6` on `multi_asset_etf_daily_20y_v1`) import on startup.
+/// 2. Clean causal runner passes both `60%` and `80%` canary probes (`max_abs_diff == 0.0`) and enriches SHAP drivers.
+/// 3. Leaky runner is caught and killed (`FAILED_LEAKAGE`, `max_abs_diff >= 0.34`).
+/// 4. Unified DSR `N` increments `6 -> 8`, hypothesis transitions to `EXHAUSTED` (`2/2`), and trial #3 is rejected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_phase2_hypotheses_unified_dsr_and_truncated_prefix_canary() {
     use pyrite_core::falsification::canary::write_weights_parquet;
@@ -686,6 +716,13 @@ async fn test_phase2_hypotheses_unified_dsr_and_truncated_prefix_canary() {
     assert_eq!(r3.result.unwrap()["isError"], true);
 }
 
+/// Adversarial security, concurrency, and process-group regression test (`B1`, `W2`, `W3`, `W5`, `W6`):
+/// 1. Rejects cross-origin `Origin` and `Sec-Fetch-Site: cross-site` POSTs with `403 Forbidden`,
+///    and blocks `/bin/sh -c` and `../` runner IDs with `400 Bad Request`.
+/// 2. Fires 4 concurrent falsification runs against `trial_budget = 1` and asserts `1` `200 OK`
+///    winner + `3` `409 Conflict` losers (`trials_used == 1`, zero TOCTOU overshoot).
+/// 3. Confirms a timed-out runner kills its background grandchild via `setpgid`/`killpg` and spends its budget slot.
+/// 4. Confirms exit-0 missing `--out` errors cleanly and `SKIPPED_CHEAP_KILL` writes empty probes to SQLite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_adversarial_b1_w2_w3_w5_security_concurrency_and_process_group() {
     use pyrite_core::falsification::canary::write_weights_parquet;

@@ -1,3 +1,34 @@
+//! Sandboxed external ML/quant CLI runner executor and 2-probe Truncated-Prefix Canary auditor.
+//!
+//! In plain English, this module lets researchers and AI agents run external models written in any
+//! language (Python, LightGBM, PyTorch, C++, Rust) against Pyrite's Single Feature Truth Parquet
+//! exports while keeping Pyrite itself a pure-Rust server—and catching subtle future-data leakage
+//! empirically before any result can pass falsification.
+//!
+//! # Security, OS Isolation & Causality Guarantees
+//!
+//! - **Sanitized subprocess environment (`env_clear()`):** `invoke_runner_subprocess` spawns the
+//!   validated binary directly via `tokio::process::Command::new` (no shell parsing), clears all
+//!   inherited environment variables via `env_clear()` so API keys or credentials in the parent
+//!   process never leak to model scripts, and injects only a minimal allowlist (`PATH`, `HOME`,
+//!   `LANG`, optional `LC_ALL`/`TMPDIR`, `PYRITE_EXPORT_CUTOFF`, and `PYRITE_SEED`).
+//! - **Unix process-group containment (`setpgid` + `killpg`):** Each child enters a dedicated Unix
+//!   process group (`libc::setpgid(0, 0)`) prior to `exec`. If execution exceeds `timeout_secs`,
+//!   `libc::killpg(pid, libc::SIGKILL)` terminates the entire process tree so multi-worker Python,
+//!   Joblib, or OpenMP grandchildren never linger as orphans, while file-backed `stdout`/`stderr`
+//!   logs prevent noisy scripts from inflating server RSS memory.
+//! - **Pre-execution trial reservation & SHA-256 manifest verification:** `run_external_runner_pipeline`
+//!   atomically reserves 1 hypothesis budget slot *before* launching the subprocess (eliminating
+//!   concurrent TOCTOU bypasses and uncounted crash retries) and verifies every exported feature
+//!   Parquet file against its cryptographic SHA-256 manifest via `verify_export_manifest`.
+//! - **Gate-first 2-probe Truncated-Prefix Canary:** Runs cheap baseline kill gates first; when
+//!   `force_canary` is enabled or the baseline clears `sr_annualized > 0.30` and
+//!   `min_2x_friction_sharpe_ann > 0.0`, re-exports truncated IS prefixes at `60%` and `80%` of the
+//!   IS bar count (using exact bar epoch timestamp `cutoff_sec`) into isolated `probe_60pct/` and
+//!   `probe_80pct/` directories so the runner cannot peek at `full/` files. Re-running with the
+//!   same `--seed` verifies `max |delta_w| <= tolerance` across overlapping timestamps, catching
+//!   full-sample scaling, target lookahead, or non-causal rolling windows.
+
 use crate::AppState;
 use anyhow::{anyhow, Result};
 use pyrite_core::export::{
@@ -20,50 +51,73 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
+/// Request payload for executing a registered external CLI model through the full IS feature export,
+/// kill-gate evaluation, and 2-probe Truncated-Prefix Canary pipeline (`POST /api/experiments/run-external`
+/// and `run_external_runner` MCP tool).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunExternalRunnerRequest {
+    /// Human-readable experiment title stored in `experiment_results` and displayed in the GUI.
     pub title: String,
+    /// Identifier of a previously registered external runner in SQLite `external_runners`.
     pub runner_id: String,
+    /// Target blinded market-data vault identifier.
     pub vault_id: String,
+    /// Instrument symbol within `vault_id`.
     pub symbol: String,
+    /// Bar timeframe string (defaults to `"1d"`).
     #[serde(default = "default_tf")]
     pub timeframe: String,
+    /// Optional causal indicator columns exported alongside OHLCV in the feature Parquet.
     #[serde(default)]
     pub indicators: Vec<IndicatorInstanceRequest>,
+    /// Optional pre-registered hypothesis ID whose trial budget will be atomically decremented pre-run.
     #[serde(default)]
     pub hypothesis_id: Option<String>,
+    /// One-way slippage assumption in basis points (defaults to `3.0` bps).
     #[serde(default = "default_slip")]
     pub slippage_bps: f64,
+    /// One-way commission assumption in basis points (defaults to `1.0` bps).
     #[serde(default = "default_comm")]
     pub commission_bps: f64,
+    /// Whether negative target weights (`[-1.0, 0.0)`) are permitted or clamped to long/flat (`[0.0, 1.0]`).
     #[serde(default)]
     pub allow_short: bool,
+    /// Number of walk-forward and PBO cross-validation folds (defaults to `4`).
     #[serde(default = "default_folds")]
     pub n_folds: usize,
+    /// Deterministic PRNG seed passed via `--seed` and `PYRITE_SEED` (defaults to runner's `default_seed`).
     #[serde(default)]
     pub seed: Option<u64>,
     /// P1 = Option B (Gate-first): set `true` to force 2-probe Truncated-Prefix Canary even if cheap gates fail.
     #[serde(default)]
     pub force_canary: bool,
+    /// Maximum tolerated absolute weight drift (`max |w_full(t) - w_probe(t)|`) across prefix timestamps.
     #[serde(default)]
     pub canary_tolerance: Option<f64>,
+    /// Free-form researcher or agent notes persisted alongside the experiment scorecard.
     #[serde(default)]
     pub notes: String,
 }
 
+/// Serde default timeframe (`"1d"`).
 fn default_tf() -> String {
     "1d".to_string()
 }
+/// Serde default one-way slippage (`3.0` bps).
 fn default_slip() -> f64 {
     3.0
 }
+/// Serde default one-way commission (`1.0` bps).
 fn default_comm() -> f64 {
     1.0
 }
+/// Serde default walk-forward fold count (`4`).
 fn default_folds() -> usize {
     4
 }
 
+/// Read at most `max_bytes` from a subprocess log file on disk, decoding lossily as UTF-8 so
+/// multi-megabyte crash dumps cannot bloat error payloads or server memory.
 fn read_bounded_log(path: &Path, max_bytes: usize) -> String {
     let Ok(mut f) = File::open(path) else {
         return String::new();
@@ -97,6 +151,8 @@ async fn invoke_runner_subprocess(
     let stdout_file = File::create(&stdout_path)?;
     let stderr_file = File::create(&stderr_path)?;
 
+    // Direct `Command::new` invocation avoids any shell expansion; `env_clear()` strips parent
+    // secrets while passing only essential locale/PATH vars plus deterministic cutoff & seed metadata.
     let mut cmd = Command::new(&runner.executable);
     cmd.args(&runner.fixed_args)
         .arg("--input")
@@ -134,6 +190,8 @@ async fn invoke_runner_subprocess(
         }
     }
 
+    // Place the child in its own Unix process group (`pgid == child_pid`) before `exec` so timeout
+    // teardown via `killpg` reaps the entire worker subtree (e.g., Python multiprocessing/OpenMP).
     #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
@@ -165,6 +223,8 @@ async fn invoke_runner_subprocess(
             )
         })?,
         Err(_) => {
+            // Hard wall-clock timeout: send `SIGKILL` to the entire Unix process group first,
+            // then kill and reap the direct child handle to prevent zombie/orphan processes.
             #[cfg(unix)]
             if let Some(pid) = child_pid {
                 unsafe {
@@ -333,6 +393,8 @@ pub async fn run_external_runner_pipeline(
     })
     .await??;
 
+    // Require positive annualized Sharpe (> 0.30) and survival at 2x transaction friction (> 0.0)
+    // before spending 2x additional subprocess runs on the Truncated-Prefix Canary (unless `force_canary`).
     let passes_cheap_bar = pre_res.scorecard.sr_annualized > 0.30
         && pre_res.scorecard.min_2x_friction_sharpe_ann > 0.0;
 
@@ -346,6 +408,8 @@ pub async fn run_external_runner_pipeline(
             vaults3.load_bars(&vid3, &sym3, tf, None, None, None)
         })
         .await??;
+        // Anchor the two truncated prefixes at 60% and 80% of the IS bar series using exact epoch seconds
+        // so intraday as well as daily timeframes truncate cleanly on bar boundaries.
         let n_bars = bar_res.bars.len();
         let idx_60 = ((n_bars as f64) * 0.60).floor() as usize;
         let idx_80 = ((n_bars as f64) * 0.80).floor() as usize;
@@ -409,6 +473,8 @@ pub async fn run_external_runner_pipeline(
                     let p_sigs =
                         tokio::task::spawn_blocking(move || load_weights_parquet(&p_out_c))
                             .await??;
+                    // Compare full-IS weights vs truncated-prefix weights strictly over `t <= p_sec`:
+                    // any drift `> tolerance` proves future bars influenced earlier predictions.
                     match compare_prefix_weights(&full_signals, &p_sigs, p_sec) {
                         Ok((diff, compared)) => {
                             let passed = diff.is_finite() && diff <= tolerance;

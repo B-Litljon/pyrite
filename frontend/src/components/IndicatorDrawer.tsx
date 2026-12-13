@@ -1,3 +1,20 @@
+/**
+ * Right-drawer technical indicator catalog browser and active layer parameter stack.
+ *
+ * Plain English:
+ * Lets the user search across Pyrite's full catalog of native Rust, TA-Lib, and
+ * `build-A-bot` Lab indicators (Overlap, Momentum, Volatility, Volume, Cycle,
+ * Pattern Recognition, and Lab Features), stack unlimited overlay or sub-pane
+ * instances onto `ChartCanvas`, toggle their visibility, and tune parameters live.
+ *
+ * Mechanism:
+ * Reads `IndicatorCatalogEntry[]` fetched from `GET /api/indicators/catalog` and
+ * auto-generates numeric range sliders, boolean checkboxes, or string inputs
+ * directly from each indicator's Rust `ParamSchema[]`. Mutations propagate up
+ * to `App`, which persists the active stack to SQLite (`PUT /api/layout`) and
+ * triggers either a debounced (`90ms`) `POST /api/indicators/compute` call or a
+ * live `"update_indicators"` WebSocket message during causal replay.
+ */
 import React, { useMemo, useState } from "react";
 import { Plus, Eye, EyeOff, Trash2, Layers, Search } from "lucide-react";
 import type {
@@ -6,15 +23,27 @@ import type {
   ParamSchema,
 } from "../types";
 
+/**
+ * Props passed from `App` to `IndicatorDrawer`.
+ */
 interface IndicatorDrawerProps {
+  /** Complete catalog of indicators exposed by the Rust backend. */
   catalog: IndicatorCatalogEntry[];
+  /** Ordered list of indicator instances currently stacked on the workspace. */
   activeIndicators: ActiveIndicatorConfig[];
+  /** Appends a new indicator instance initialized with its catalog default parameters. */
   onAdd: (entry: IndicatorCatalogEntry) => void;
+  /** Updates a single parameter key on a specific stacked indicator `instanceId`. */
   onUpdateParam: (instanceId: string, key: string, value: unknown) => void;
+  /** Toggles eye visibility on a stacked indicator without losing its parameters. */
   onToggleVisible: (instanceId: string) => void;
+  /** Removes a stacked indicator instance from the workspace. */
   onRemove: (instanceId: string) => void;
 }
 
+/**
+ * Searchable indicator picker and dynamic hyperparameter tuning panel.
+ */
 export const IndicatorDrawer: React.FC<IndicatorDrawerProps> = ({
   catalog,
   activeIndicators,
@@ -23,10 +52,12 @@ export const IndicatorDrawer: React.FC<IndicatorDrawerProps> = ({
   onToggleVisible,
   onRemove,
 }) => {
+  // Local catalog filter & dropdown selection state
   const [selectedCategory, setSelectedCategory] = useState<string>("ALL");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedId, setSelectedId] = useState<string>("");
 
+  // Extract distinct indicator categories in catalog order for the category filter dropdown
   const categories = useMemo(() => {
     const seen = new Set<string>();
     const list: string[] = [];
@@ -40,6 +71,7 @@ export const IndicatorDrawer: React.FC<IndicatorDrawerProps> = ({
     return list;
   }, [catalog]);
 
+  // Filter catalog entries by selected category and case-insensitive substring match
   const filteredCatalog = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return catalog.filter((item) => {
@@ -56,12 +88,17 @@ export const IndicatorDrawer: React.FC<IndicatorDrawerProps> = ({
     });
   }, [catalog, selectedCategory, searchQuery]);
 
+  // Keep dropdown selection valid whenever category/search filters narrow the list
   const effectiveId =
     filteredCatalog.some((c) => c.id === selectedId)
       ? selectedId
       : filteredCatalog[0]?.id || "";
   const selectedEntry = filteredCatalog.find((c) => c.id === effectiveId);
 
+  /**
+   * Renders an appropriate controlled input widget (`range`, `checkbox`, or `text`)
+   * for a single `ParamSchema` definition on a stacked indicator instance.
+   */
   const renderParamControl = (
     inst: ActiveIndicatorConfig,
     schema: ParamSchema,
@@ -144,6 +181,7 @@ export const IndicatorDrawer: React.FC<IndicatorDrawerProps> = ({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      {/* Top card: Category filter, text search, indicator selector, and "+ Stack" button */}
       <div className="card">
         <div className="card-header">
           <span
@@ -243,6 +281,7 @@ export const IndicatorDrawer: React.FC<IndicatorDrawerProps> = ({
         )}
       </div>
 
+      {/* Stacked indicator cards with visibility toggles, remove buttons, and parameter sliders */}
       {activeIndicators.length === 0 ? (
         <div
           className="card"

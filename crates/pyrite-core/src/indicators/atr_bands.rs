@@ -1,3 +1,20 @@
+//! Causal Keltner-style ATR volatility bands (`EMA +/- multiplier * Wilder ATR`) and shared ATR primitive.
+//!
+//! # Plain-English Role
+//! `atr_bands` overlays a smooth exponential moving average centerline surrounded by volatility-adaptive
+//! upper and lower channels scaled to Wilder's Average True Range (ATR). It helps visualize breakout
+//! thresholds and trailing-stop distances on the price chart, while exporting `compute_wilder_atr` as
+//! the shared stop-sizing primitive across Pyrite's DSL and native strategies.
+//!
+//! # Exact Mechanism
+//! 1. Computes `basis = EMA(close, ema_period)` via `compute_ema_series` and `atr = WilderATR(bars, atr_period)`.
+//! 2. Emits three `PriceOverlay` traces (`Upper ATR`, `EMA <ema_period>`, `Lower ATR`); envelope values
+//!    remain `None` until *both* `ema_period` and `atr_period` lookbacks have warmed up.
+//! 3. `compute_wilder_atr` defines True Range at bar `0` as `high - low` and at bar `i >= 1` as
+//!    `max(high - low, |high - prev_close|, |low - prev_close|)`, seeds bar `period - 1` with the simple
+//!    average of `tr[0..period]`, and updates subsequent bars via Wilder's RMA recurrence
+//!    `atr_i = (atr_{i-1} * (period - 1) + tr_i) / period`.
+
 use super::{
     compute_ema_series, param_f64, param_i64, Indicator, IndicatorOutput, IndicatorPlacement,
     IndicatorPoint, IndicatorSeries, ParamSchema, ParamType, SeriesStyle,
@@ -6,6 +23,7 @@ use crate::vault::OhlcvBar;
 use anyhow::Result;
 use serde_json::{json, Value};
 
+/// Price-overlay indicator plotting an EMA centerline with `+/- multiplier * Wilder ATR` envelopes.
 pub struct AtrBandsIndicator;
 
 impl Indicator for AtrBandsIndicator {
@@ -81,6 +99,7 @@ impl Indicator for AtrBandsIndicator {
         let mut upper_pts = Vec::with_capacity(bars.len());
         let mut lower_pts = Vec::with_capacity(bars.len());
 
+        // Emit `basis` as soon as `ema_p` warms up, and emit upper/lower bands once both `ema_p` and `atr_p` are ready.
         for i in 0..bars.len() {
             let t = bars[i].time;
             let (b_val, u_val, l_val) = match (basis[i], atr[i]) {
@@ -147,6 +166,11 @@ impl Indicator for AtrBandsIndicator {
     }
 }
 
+/// Compute strictly causal Wilder-smoothed Average True Range (`ATR`) over `bars`.
+///
+/// Indices `0..period - 1` return `None`; index `period - 1` is seeded with the simple arithmetic
+/// mean of the first `period` True Range values, and indices `>= period` apply Wilder's `1 / period`
+/// RMA smoothing.
 pub fn compute_wilder_atr(bars: &[OhlcvBar], period: usize) -> Vec<Option<f64>> {
     let n = bars.len();
     let mut out = vec![None; n];
@@ -154,6 +178,7 @@ pub fn compute_wilder_atr(bars: &[OhlcvBar], period: usize) -> Vec<Option<f64>> 
         return out;
     }
 
+    // True Range accounts for overnight/inter-bar gaps against `bars[i - 1].close`.
     let mut tr = Vec::with_capacity(n);
     for i in 0..n {
         let hl = bars[i].high - bars[i].low;
@@ -167,6 +192,7 @@ pub fn compute_wilder_atr(bars: &[OhlcvBar], period: usize) -> Vec<Option<f64>> 
         }
     }
 
+    // Seed Wilder's RMA with the first `period` True Range observations, then update recursively.
     let mut atr = tr[0..period].iter().sum::<f64>() / (period as f64);
     out[period - 1] = Some(atr);
     let pf = period as f64;

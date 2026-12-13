@@ -1,3 +1,32 @@
+//! Declarative JSON rule-based strategy DSL, static validator, and pure-Rust causal compiler.
+//!
+//! # Plain-English Role
+//! Researchers and MCP agents often want to test custom multi-indicator trading hypotheses (such as
+//! "buy when fast EMA crosses above slow EMA while RSI > 50 and Kaufman Efficiency Ratio > 0.35,
+//! then trail a 2.5x Wilder ATR stop") without writing or compiling new Rust crates or executing
+//! untrusted Python scripts. This module defines a declarative JSON rule schema (`DslStrategySpec`),
+//! statically validates it against `IndicatorRegistry`, and compiles it directly into a strictly
+//! causal pure-Rust `Strategy` (`DslCompiledStrategy`) subject to all 7 Pyrite kill gates.
+//!
+//! # Exact Mechanism
+//! 1. **Validation (`validate_dsl_spec`)**: Rejects empty names, missing entry rules, out-of-range
+//!    position sizing (`0.05..=1.0`), fantasy zero-cost friction (`slippage_bps + commission_bps <= 0`),
+//!    unknown `indicator_id` references, duplicate indicator aliases, invalid OHLCV field names, and
+//!    non-finite constants.
+//! 2. **Causal Evaluation (`DslCompiledStrategy::generate_symbol_weights`)**: Precomputes every
+//!    aliased indicator once on the IS bar slice via `IndicatorRegistry::compute_instance` (selecting
+//!    multi-trace outputs via `series_index`), computes `compute_wilder_atr` for stop/target sizing,
+//!    and steps bar-by-bar (`t in 1..n`):
+//!    - Active positions increment `bars_held`, ratchet trailing ATR stops monotonically in the trade's
+//!      favor, and exit when *any* (`OR`) stop-loss, take-profit, `max_holding_bars` time limit, or
+//!      `exit_long` / `exit_short` condition fires.
+//!    - Flat bars enter when *all* (`AND`) `entry_long` (or `entry_short` when `allow_short == true`)
+//!      conditions hold at bar `t`. `CrossesAbove` and `CrossesBelow` inspect only `(t - 1, t)` and
+//!      evaluate to `false` whenever either bar is still in indicator warm-up (`None`).
+//! 3. **Overfitting Audit Exposure (`meta`)**: Exposes `atr_stop_mult` and `position_size` in
+//!    `param_schema` so `Strategy::perturbation_params` automatically tests `+/-15%` risk-parameter
+//!    neighbors inside 8-block symmetric CSCV PBO and the perturbation stability kill gate.
+
 use crate::falsification::strategies::{
     FrictionConfig, KillCriteriaConfig, Strategy, StrategyScope, StrategySpecMeta,
 };
@@ -12,92 +41,135 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Named indicator binding inside a `DslStrategySpec`, mapping a local `alias` to a specific output trace of an `IndicatorRegistry` entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DslIndicatorDef {
+    /// Unique local handle referenced by `DslOperand::Indicator` inside entry/exit conditions (e.g. `"ema_fast"`).
     pub alias: String,
+    /// Registered indicator ID in `IndicatorRegistry` (e.g. `"rsi"`, `"talib_bbands"`, `"bab_vol_term_structure"`).
     pub indicator_id: String,
+    /// JSON parameter overrides forwarded to `Indicator::compute`.
     #[serde(default)]
     pub params: Value,
+    /// 0-based index into `IndicatorOutput::series` (falls back to `0` if out of range; e.g. `0` = Upper, `1` = Mid for `talib_bbands`).
     #[serde(default)]
     pub series_index: usize,
 }
 
+/// Left-hand or right-hand value source inside a `DslCondition`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DslOperand {
+    /// Raw bar OHLCV field (`"open"`, `"high"`, `"low"`, `"close"`, or `"volume"`).
     Price { field: String }, // "open" | "high" | "low" | "close" | "volume"
+    /// Computed trace of a `DslIndicatorDef` identified by its `alias`.
     Indicator { alias: String },
+    /// Fixed finite scalar threshold (e.g. `50.0` or `0.35`).
     Constant { value: f64 },
 }
 
+/// Binary relational or causal crossover operator comparing two `DslOperand` values at bar `t`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DslComparator {
+    /// Strictly greater than at bar `t` (`left[t] > right[t]`).
     Gt,
+    /// Greater than or equal at bar `t` (`left[t] >= right[t]`).
     Gte,
+    /// Strictly less than at bar `t` (`left[t] < right[t]`).
     Lt,
+    /// Less than or equal at bar `t` (`left[t] <= right[t]`).
     Lte,
+    /// Causal upward crossover (`left[t - 1] <= right[t - 1]` and `left[t] > right[t]`).
     CrossesAbove,
+    /// Causal downward crossover (`left[t - 1] >= right[t - 1]` and `left[t] < right[t]`).
     CrossesBelow,
 }
 
+/// Atomic boolean predicate (`left op right`) evaluated causally at bar `t`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DslCondition {
+    /// Left-hand operand evaluated at `t` (and `t - 1` for crossover operators).
     pub left: DslOperand,
+    /// Comparison or crossover operator.
     pub op: DslComparator,
+    /// Right-hand operand evaluated at `t` (and `t - 1` for crossover operators).
     pub right: DslOperand,
 }
 
+/// Complete serializable JSON specification for a user- or agent-authored causal rule-based strategy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DslStrategySpec {
+    /// Stable strategy identifier (normalized to `custom_*` by `sanitize_dsl_id`).
     pub id: String,
+    /// Human-readable strategy title shown in the workbench and scorecard.
     pub name: String,
+    /// Optional prose summary of the trading hypothesis.
     #[serde(default)]
     pub description: String,
+    /// Whether `entry_short` rules are permitted to open negative (`-position_size`) positions.
     #[serde(default)]
     pub allow_short: bool,
+    /// Target portfolio weight magnitude (`0.05..=1.0`) allocated while a signal is active.
     #[serde(default = "default_position_size")]
     pub position_size: f64,
+    /// Wilder ATR lookback period used to scale trailing stops and take-profit targets.
     #[serde(default = "default_atr_period")]
     pub atr_period: usize,
+    /// Trailing stop distance in Wilder ATR multiples (`0.0` disables the ATR stop).
     #[serde(default = "default_atr_stop_mult")]
     pub atr_stop_mult: f64,
+    /// Fixed take-profit target distance from entry close in Wilder ATR multiples (`0.0` disables take-profit).
     #[serde(default)]
     pub atr_tp_mult: f64,
+    /// Maximum bars a position may remain open before a forced time-stop exit (`0` disables the time stop).
     #[serde(default)]
     pub max_holding_bars: usize,
+    /// Assumed one-way execution slippage in basis points (`1 bps = 0.01%`).
     #[serde(default = "default_slippage")]
     pub slippage_bps: f64,
+    /// Assumed one-way brokerage/exchange commission in basis points.
     #[serde(default = "default_commission")]
     pub commission_bps: f64,
+    /// Indicator instances precomputed and bound to local aliases before rule evaluation.
     #[serde(default)]
     pub indicators: Vec<DslIndicatorDef>,
+    /// Conjunctive (`ALL` must hold) conditions required to enter a long position when flat.
     #[serde(default)]
     pub entry_long: Vec<DslCondition>,
+    /// Disjunctive (`ANY` triggers exit) rule conditions closing an active long position.
     #[serde(default)]
     pub exit_long: Vec<DslCondition>,
+    /// Conjunctive (`ALL` must hold) conditions required to enter a short position when flat and `allow_short == true`.
     #[serde(default)]
     pub entry_short: Vec<DslCondition>,
+    /// Disjunctive (`ANY` triggers exit) rule conditions closing an active short position.
     #[serde(default)]
     pub exit_short: Vec<DslCondition>,
 }
 
+/// Default DSL position weight (`1.0` = 100% notional).
 fn default_position_size() -> f64 {
     1.0
 }
+/// Default Wilder ATR lookback (`14` bars) for DSL trailing stops and take-profit targets.
 fn default_atr_period() -> usize {
     14
 }
+/// Default trailing ATR stop distance (`2.5x` ATR).
 fn default_atr_stop_mult() -> f64 {
     2.5
 }
+/// Default one-way slippage assumption (`3.0` bps).
 fn default_slippage() -> f64 {
     3.0
 }
+/// Default one-way commission assumption (`1.0` bps).
 fn default_commission() -> f64 {
     1.0
 }
 
+/// Normalize an arbitrary user-provided DSL ID into a `custom_`-prefixed lowercase alphanumeric/underscore slug.
 pub fn sanitize_dsl_id(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
@@ -115,6 +187,7 @@ pub fn sanitize_dsl_id(raw: &str) -> String {
     }
 }
 
+/// Statically validate a `DslStrategySpec` against `indicators` before compilation or persistence.
 pub fn validate_dsl_spec(spec: &DslStrategySpec, indicators: &IndicatorRegistry) -> Result<()> {
     if spec.name.trim().is_empty() {
         return Err(anyhow!("Strategy name cannot be empty"));
@@ -187,22 +260,26 @@ pub fn validate_dsl_spec(spec: &DslStrategySpec, indicators: &IndicatorRegistry)
     Ok(())
 }
 
+/// Validated, executable `Strategy` wrapper around a `DslStrategySpec` and shared `IndicatorRegistry`.
 pub struct DslCompiledStrategy {
     spec: DslStrategySpec,
     indicators: Arc<IndicatorRegistry>,
 }
 
 impl DslCompiledStrategy {
+    /// Validate `spec` against `indicators` and construct an executable causal `DslCompiledStrategy`.
     pub fn new(spec: DslStrategySpec, indicators: Arc<IndicatorRegistry>) -> Result<Self> {
         validate_dsl_spec(&spec, &indicators)?;
         Ok(Self { spec, indicators })
     }
 
+    /// Borrow the underlying validated `DslStrategySpec`.
     pub fn spec(&self) -> &DslStrategySpec {
         &self.spec
     }
 }
 
+/// Resolve a `DslOperand` at bar `idx`, returning `None` if an indicator is still warming up or a price is non-finite.
 fn eval_operand(
     op: &DslOperand,
     bars: &[OhlcvBar],
@@ -231,12 +308,14 @@ fn eval_operand(
     }
 }
 
+/// Causally evaluate a single `DslCondition` at bar `t` (inspecting only `t` and, for crossovers, `t - 1`).
 fn eval_condition(
     cond: &DslCondition,
     bars: &[OhlcvBar],
     series_map: &HashMap<String, Vec<Option<f64>>>,
     t: usize,
 ) -> bool {
+    // Missing/warm-up values on either side evaluate to `false` so positions never trigger on uninitialized lookbacks.
     let (Some(l_cur), Some(r_cur)) = (
         eval_operand(&cond.left, bars, series_map, t),
         eval_operand(&cond.right, bars, series_map, t),
@@ -396,6 +475,8 @@ impl Strategy for DslCompiledStrategy {
             let c = bars[t].close;
             let cur_atr = atr[t].unwrap_or(0.0);
 
+            // 1. Manage active long/short positions first: ratchet trailing ATR stops only in the favorable
+            // direction and exit if ANY (`OR`) stop, take-profit, time-stop, or rule exit condition fires.
             if pos > 0.0 {
                 bars_held += 1;
                 if stop_mult > 0.0 && cur_atr > 0.0 {
@@ -434,6 +515,7 @@ impl Strategy for DslCompiledStrategy {
                 }
             }
 
+            // 2. When flat, require ALL (`AND`) entry conditions to hold simultaneously before opening a trade.
             if pos == 0.0 {
                 let enter_long = !self.spec.entry_long.is_empty()
                     && self

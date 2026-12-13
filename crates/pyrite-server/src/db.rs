@@ -1,3 +1,35 @@
+//! SQLite persistence, external-runner workspace sandbox, legacy `build-A-bot` DSR import, and
+//! atomic hypothesis budget enforcement.
+//!
+//! In plain English, `PyriteDb` is Pyrite's single embedded SQLite ledger (running in `WAL` journal
+//! mode with `foreign_keys = ON` behind a thread-safe `Arc<Mutex<Connection>>`). It persists user
+//! chart drawings, workspace UI layouts, custom JSON-DSL strategies, strategy run summaries, full
+//! experiment autopsies, pre-registered research hypotheses, external CLI runner specs, 2-probe
+//! Canary audit logs, and the unified Deflated Sharpe Ratio (`DSR`) trial ledger.
+//!
+//! # Security & Statistical Guarantees
+//!
+//! - **Runner path sandbox preserving `.venv/bin/python` `argv[0]` symlinks:**
+//!   `validate_and_normalize_runner_spec` restricts `runner_id` to `[a-zA-Z0-9_-]{1,64}`, rejects
+//!   shells/network/destructive binaries (`BANNED_RUNNER_BINARIES`) and inline code-evaluation flags
+//!   (`BANNED_INLINE_EVAL_FLAGS`), and canonicalizes `working_dir`, executables, and script arguments
+//!   against allowed workspace roots (`project_root`, its parent directory when at least 3 path
+//!   components deep, and the OS temp directory). Crucially, after validating the canonical target,
+//!   it persists the **non-dereferenced** `candidate_exe` path so Python virtualenvs (`.venv/bin/python`
+//!   symlinking to `/usr/bin/python3.x`) preserve their `argv[0]` symlink path and load `.venv`
+//!   packages—while forcing any `/usr/bin` or `/usr/local/bin` interpreter to execute a verified
+//!   script file residing inside the workspace.
+//! - **Legacy `build-A-bot` baseline selection DSR import (`import_legacy_bab_trials`):** At server
+//!   startup, opens `<vault_root>/trial_ledger.sqlite3` read-only (when present) and idempotently
+//!   imports deduplicated historical `baseline_selection` trials (such as the 71 prior `build-A-bot`
+//!   selection trials) into `dsr_trials` via `INSERT OR IGNORE`. Carrying forward prior trial history
+//!   prevents switching workbenches from artificially resetting the multiple-testing denominator `N`.
+//! - **Atomic pre-execution hypothesis trial reservation (`reserve_hypothesis_trial`):** Executes a
+//!   single conditional SQL `UPDATE` (`WHERE hypothesis_id = ?2 AND status = 'OPEN' AND trials_used < trial_budget`)
+//!   inside a transaction *before* running any strategy or spawning an external runner, automatically
+//!   transitioning `status` to `'EXHAUSTED'` on the final slot. This eliminates concurrent TOCTOU
+//!   budget races and prevents free retry p-hacking via intentional crashes or timeouts.
+
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use pyrite_core::falsification::canary::{CanaryAuditReport, ExternalRunnerSpec};
@@ -9,6 +41,10 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Persisted pre-registered research hypothesis with a hard trial budget (`1..=100`).
+///
+/// Tracks `trials_used` and lifecycle `status` (`OPEN`, `EXHAUSTED`, `FALSIFIED`, or `ARCHIVED`)
+/// so iterative candidate testing cannot silently p-hack a vault without exhausting a declared budget.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HypothesisRecord {
     pub hypothesis_id: String,
@@ -25,6 +61,7 @@ pub struct HypothesisRecord {
     pub updated_at: String,
 }
 
+/// Request payload for opening (pre-registering) a new research hypothesis in SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenHypothesisRequest {
     #[serde(default)]
@@ -41,16 +78,20 @@ pub struct OpenHypothesisRequest {
     pub trial_budget: i64,
 }
 
+/// Serde default hypothesis timeframe (`"1d"`).
 fn default_hyp_tf() -> String {
     "1d".to_string()
 }
+/// Serde default target metric (`"next_bar_return_sign"`).
 fn default_hyp_target() -> String {
     "next_bar_return_sign".to_string()
 }
+/// Serde default hypothesis trial cap (`20` trials).
 fn default_hyp_budget() -> i64 {
     20
 }
 
+/// Stored SQLite wrapper around a validated `ExternalRunnerSpec` plus creation/update timestamps.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalRunnerRecord {
     pub spec: ExternalRunnerSpec,
@@ -58,8 +99,13 @@ pub struct ExternalRunnerRecord {
     pub updated_at: String,
 }
 
+/// Typed domain error returned when pre-reserving or recording a trial against a hypothesis fails.
+///
+/// Allows HTTP handlers to map `BudgetError::Exhausted` to `409 Conflict` while returning
+/// `400 Bad Request` for `BudgetError::Unknown`.
 #[derive(Debug, thiserror::Error)]
 pub enum BudgetError {
+    /// Hypothesis exists in SQLite but is either non-`OPEN` or has already used all `trial_budget` slots.
     #[error("Hypothesis '{id}' trial budget exhausted ({used}/{budget}, status={status}) — open a new thesis instead of p-hacking.")]
     Exhausted {
         id: String,
@@ -67,19 +113,26 @@ pub enum BudgetError {
         budget: i64,
         status: String,
     },
+    /// Referenced `hypothesis_id` does not exist in the `hypotheses` table.
     #[error("Unknown hypothesis_id '{0}'")]
     Unknown(String),
 }
 
+/// Downcast an `anyhow::Error` to check whether a run was rejected due to an exhausted/closed
+/// hypothesis budget (`HTTP 409 Conflict`).
 pub fn is_budget_exhausted_error(err: &anyhow::Error) -> bool {
     matches!(err.downcast_ref::<BudgetError>(), Some(BudgetError::Exhausted { .. }))
 }
 
+/// Disallowed direct runner executable basenames (command shells, raw socket/HTTP utilities, and
+/// destructive filesystem tools) checked against both the symlink basename and canonical binary name.
 const BANNED_RUNNER_BINARIES: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "cmd", "powershell", "pwsh", "nc",
     "ncat", "socat", "curl", "wget", "rm", "dd", "mkfs",
 ];
 
+/// Disallowed interpreter flags in `fixed_args` that would execute arbitrary inline code strings or
+/// arbitrary installed modules without pointing at a canonicalized script file inside the workspace.
 const BANNED_INLINE_EVAL_FLAGS: &[&str] = &["-c", "-e", "--eval", "-m"];
 
 /// Validate `runner_id` (`^[a-zA-Z0-9_-]{1,64}$`), reject naked shells and inline eval flags,
@@ -102,6 +155,8 @@ pub fn validate_and_normalize_runner_spec(
     }
     spec.runner_id = rid;
 
+    // Assemble canonical workspace boundary roots: `project_root`, its immediate parent workspace
+    // (only if deep enough not to be `/` or `/home`), and the OS temp directory (used by integration tests).
     let mut allowed_roots: Vec<PathBuf> = Vec::new();
     if let Ok(cp) = std::fs::canonicalize(project_root) {
         if let Some(parent) = cp.parent() {
@@ -151,6 +206,7 @@ pub fn validate_and_normalize_runner_spec(
     };
 
     // Keep non-dereferenced executable path (preserves Python .venv/bin/python argv[0] discovery)
+    // while also resolving `canon_exe` so symlink escapes and disguised shell symlinks are caught.
     let candidate_exe = if exe_path.is_absolute() {
         exe_path
     } else {
@@ -166,6 +222,8 @@ pub fn validate_and_normalize_runner_spec(
     }
     let canon_exe = std::fs::canonicalize(&candidate_exe)?;
 
+    // Reject banned binaries on BOTH the user-supplied path (`candidate_exe`) and the dereferenced
+    // target (`canon_exe`) so renaming a symlink to `bash` inside the workspace cannot bypass the blocklist.
     for p in [&candidate_exe, &canon_exe] {
         if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
             let lower = name.to_ascii_lowercase();
@@ -234,10 +292,12 @@ pub fn validate_and_normalize_runner_spec(
         }
     }
 
+    // Store `candidate_exe` (not `canon_exe`) so `.venv/bin/python` keeps its virtualenv `argv[0]`.
     spec.executable = candidate_exe.display().to_string();
     Ok(spec)
 }
 
+/// User- or LLM-authored JSON-DSL strategy persisted in `custom_strategies`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomStrategyRecord {
     pub id: String,
@@ -248,6 +308,7 @@ pub struct CustomStrategyRecord {
     pub updated_at: String,
 }
 
+/// Full deserialized falsification/external-model autopsy stored in `experiment_results`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredExperimentRecord {
     pub run_id: String,
@@ -256,12 +317,15 @@ pub struct StoredExperimentRecord {
     pub result: FalsificationRunResult,
 }
 
+/// Time-and-price coordinate anchor `(unix_epoch_secs, price)` for a chart drawing vertex.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrawingPoint {
     pub time: i64,
     pub price: f64,
 }
 
+/// Chart annotation or geometric drawing (trendline, horizontal level, pinned note) scoped to a
+/// `(vault_id, symbol, timeframe)` chart view in SQLite `drawings`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrawingRecord {
     pub id: String,
@@ -278,6 +342,7 @@ pub struct DrawingRecord {
     pub updated_at: String,
 }
 
+/// Compact leaderboard/history row from `strategy_runs` used to populate the GUI Recent Runs list.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyRunSummary {
     pub run_id: String,
@@ -294,6 +359,9 @@ pub struct StrategyRunSummary {
     pub created_at: String,
 }
 
+/// Thread-safe handle to Pyrite's embedded SQLite database (`Arc<Mutex<rusqlite::Connection>>`).
+///
+/// Cheaply `Clone`-able across Axum request handlers, `spawn_blocking` tasks, and MCP dispatches.
 #[derive(Clone)]
 pub struct PyriteDb {
     path: PathBuf,
@@ -301,6 +369,8 @@ pub struct PyriteDb {
 }
 
 impl PyriteDb {
+    /// Open (or create) the SQLite database file at `path`, enable `WAL` journaling and foreign keys,
+    /// and idempotently initialize all 9 Pyrite schema tables and their lookup indices.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
@@ -450,10 +520,12 @@ impl PyriteDb {
         })
     }
 
+    /// Filesystem path of the underlying SQLite database file.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// Load all persisted chart drawings for `(vault_id, symbol, timeframe)` ordered oldest-first.
     pub fn list_drawings(
         &self,
         vault_id: &str,
@@ -492,6 +564,7 @@ impl PyriteDb {
         Ok(out)
     }
 
+    /// Insert a new chart drawing or update `tool_type`, `points`, `style`, and `updated_at` on ID conflict.
     pub fn upsert_drawing(&self, mut drawing: DrawingRecord) -> Result<DrawingRecord> {
         let now = Utc::now().to_rfc3339();
         if drawing.created_at.is_empty() {
@@ -525,12 +598,14 @@ impl PyriteDb {
         Ok(drawing)
     }
 
+    /// Delete a single chart drawing by `id`, returning `true` if a row existed.
     pub fn delete_drawing(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let n = conn.execute("DELETE FROM drawings WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
 
+    /// Delete every chart drawing scoped to `(vault_id, symbol, timeframe)`, returning the deleted count.
     pub fn clear_drawings(&self, vault_id: &str, symbol: &str, timeframe: &str) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let n = conn.execute(
@@ -540,6 +615,7 @@ impl PyriteDb {
         Ok(n)
     }
 
+    /// Retrieve a saved UI workspace layout JSON blob by `layout_key` (e.g., `"default"`).
     pub fn get_layout(&self, layout_key: &str) -> Result<Option<Value>> {
         let conn = self.conn.lock().unwrap();
         let raw: Option<String> = conn
@@ -555,6 +631,7 @@ impl PyriteDb {
         }
     }
 
+    /// Upsert a UI workspace layout JSON payload under `layout_key`.
     pub fn save_layout(&self, layout_key: &str, state: &Value) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let raw = serde_json::to_string(state)?;
@@ -567,6 +644,7 @@ impl PyriteDb {
         Ok(())
     }
 
+    /// Record a compact falsification run summary row in `strategy_runs` for fast Recent Runs queries.
     #[allow(clippy::too_many_arguments)]
     pub fn record_strategy_run(
         &self,
@@ -610,6 +688,7 @@ impl PyriteDb {
         Ok(())
     }
 
+    /// List the most recent `limit` strategy run summaries, optionally filtered to a single `vault_id`.
     pub fn list_strategy_runs(&self, vault_id: Option<&str>, limit: usize) -> Result<Vec<StrategyRunSummary>> {
         let conn = self.conn.lock().unwrap();
         let mut out = Vec::new();
@@ -635,6 +714,7 @@ impl PyriteDb {
         Ok(out)
     }
 
+    /// List all saved custom JSON-DSL strategies ordered by most recently updated first.
     pub fn list_custom_strategies(&self) -> Result<Vec<CustomStrategyRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -666,6 +746,7 @@ impl PyriteDb {
         Ok(out)
     }
 
+    /// Fetch a single saved custom JSON-DSL strategy by `id`, if present.
     pub fn get_custom_strategy(&self, id: &str) -> Result<Option<CustomStrategyRecord>> {
         let conn = self.conn.lock().unwrap();
         let row = conn
@@ -696,6 +777,7 @@ impl PyriteDb {
         Ok(row)
     }
 
+    /// Insert or update a custom JSON-DSL strategy while preserving its original `created_at` timestamp.
     pub fn upsert_custom_strategy(&self, spec: DslStrategySpec) -> Result<CustomStrategyRecord> {
         let now = Utc::now().to_rfc3339();
         let spec_json = serde_json::to_string(&spec)?;
@@ -735,12 +817,15 @@ impl PyriteDb {
         })
     }
 
+    /// Delete a custom JSON-DSL strategy by `id`, returning `true` if a row was removed.
     pub fn delete_custom_strategy(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let n = conn.execute("DELETE FROM custom_strategies WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
 
+    /// Persist the complete `FalsificationRunResult` (equity curve, trades, folds, regime blocks,
+    /// drawdown events, Canary audit, and scorecard) in `experiment_results` for GUI replay & inspection.
     pub fn save_experiment_result(
         &self,
         result: &FalsificationRunResult,
@@ -767,6 +852,7 @@ impl PyriteDb {
         Ok(())
     }
 
+    /// Load a stored full experiment autopsy by `run_id`.
     pub fn get_experiment_result(&self, run_id: &str) -> Result<Option<StoredExperimentRecord>> {
         let conn = self.conn.lock().unwrap();
         let row = conn
@@ -795,6 +881,7 @@ impl PyriteDb {
         Ok(row)
     }
 
+    /// Load the most recently saved experiment autopsy across all vaults (used when `run_id` is omitted).
     pub fn get_latest_experiment_result(&self) -> Result<Option<StoredExperimentRecord>> {
         let conn = self.conn.lock().unwrap();
         let row = conn
@@ -836,6 +923,8 @@ impl PyriteDb {
             return Ok(0);
         }
         let legacy = Connection::open_with_flags(&ledger_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // Deduplicate retries of identical `(dataset_id, signal_code_hash, params_hash)` triplets
+        // while ignoring friction/perturbation sub-audits so `N` counts distinct baseline selections.
         let mut stmt = legacy.prepare(
             "SELECT trial_id, dataset_id, signal_code_hash, sr_per_obs, n_obs, skew, kurt, \
                     annualization_factor, COALESCE(max_drawdown, 0.0), recorded_at \
@@ -884,6 +973,7 @@ impl PyriteDb {
             if !row.sr_per_obs.is_finite() {
                 continue;
             }
+            // Deterministic `bab_legacy_<trial_id>` key + `INSERT OR IGNORE` makes startup imports idempotent.
             let run_id = format!("bab_legacy_{}", row.trial_id);
             let sr_ann = row.sr_per_obs * row.ann.max(1.0).sqrt();
             let short_hash: String = row.signal_hash.chars().take(12).collect();
@@ -911,6 +1001,10 @@ impl PyriteDb {
         Ok(inserted)
     }
 
+    /// Pre-register a new `OPEN` research hypothesis with a clamped trial budget (`1..=100`).
+    ///
+    /// Sanitizes any caller-provided `hypothesis_id` to lowercase alphanumeric/underscore characters,
+    /// or auto-generates a timestamped `hyp_<epoch_ms>` identifier when omitted.
     pub fn open_hypothesis(&self, req: OpenHypothesisRequest) -> Result<HypothesisRecord> {
         if req.title.trim().is_empty() {
             return Err(anyhow!("Hypothesis title cannot be empty"));
@@ -957,6 +1051,7 @@ impl PyriteDb {
             .ok_or_else(|| anyhow!("Failed to load newly opened hypothesis"))
     }
 
+    /// Fetch a single pre-registered hypothesis record by `hypothesis_id`.
     pub fn get_hypothesis(&self, hypothesis_id: &str) -> Result<Option<HypothesisRecord>> {
         let conn = self.conn.lock().unwrap();
         let row = conn
@@ -971,6 +1066,7 @@ impl PyriteDb {
         Ok(row)
     }
 
+    /// List pre-registered hypotheses ordered by `updated_at` descending, optionally scoped to `vault_id`.
     pub fn list_hypotheses(&self, vault_id: Option<&str>) -> Result<Vec<HypothesisRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut out = Vec::new();
@@ -998,6 +1094,8 @@ impl PyriteDb {
         Ok(out)
     }
 
+    /// Transition a hypothesis to a terminal non-`OPEN` state (`FALSIFIED`, `ARCHIVED`, or `EXHAUSTED`),
+    /// preventing any further trials from executing against it.
     pub fn close_hypothesis(
         &self,
         hypothesis_id: &str,
@@ -1038,6 +1136,8 @@ impl PyriteDb {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
+        // Single atomic conditional UPDATE prevents concurrent callers from racing past `trial_budget`
+        // (no separate SELECT-then-UPDATE TOCTOU window) and auto-seals status to `'EXHAUSTED'` at cap.
         let updated = tx.execute(
             "UPDATE hypotheses \
              SET trials_used = trials_used + 1, \
@@ -1105,6 +1205,8 @@ impl PyriteDb {
 
         if !already_reserved {
             if let Some(ref hid) = result.hypothesis_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                // Fallback atomic budget consumption inside the DSR write transaction for callers
+                // that did not pre-reserve a slot via `reserve_hypothesis_trial`.
                 let updated = tx.execute(
                     "UPDATE hypotheses \
                      SET trials_used = trials_used + 1, \
@@ -1166,6 +1268,7 @@ impl PyriteDb {
     // Phase 2C: External CLI Runners & Truncated-Prefix Canary Audit Log
     // =========================================================================
 
+    /// Validate paths/flags via `validate_and_normalize_runner_spec` and upsert the runner into `external_runners`.
     pub fn upsert_external_runner(
         &self,
         spec: ExternalRunnerSpec,
@@ -1214,6 +1317,7 @@ impl PyriteDb {
         })
     }
 
+    /// List all registered external CLI runners ordered by `updated_at` descending.
     pub fn list_external_runners(&self) -> Result<Vec<ExternalRunnerRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1228,6 +1332,7 @@ impl PyriteDb {
         Ok(out)
     }
 
+    /// Fetch a single registered external CLI runner by `runner_id`.
     pub fn get_external_runner(&self, runner_id: &str) -> Result<Option<ExternalRunnerRecord>> {
         let conn = self.conn.lock().unwrap();
         let row = conn
@@ -1241,6 +1346,7 @@ impl PyriteDb {
         Ok(row)
     }
 
+    /// Delete an external CLI runner registration by `runner_id`, returning `true` if removed.
     pub fn delete_external_runner(&self, runner_id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let n = conn.execute(
@@ -1250,6 +1356,7 @@ impl PyriteDb {
         Ok(n > 0)
     }
 
+    /// Persist a 2-probe Truncated-Prefix Canary execution/leakage audit row in `canary_audits`.
     pub fn record_canary_audit(
         &self,
         run_id: &str,
@@ -1283,6 +1390,7 @@ impl PyriteDb {
     }
 }
 
+/// Map a 12-column `hypotheses` SQLite row into a typed `HypothesisRecord`.
 fn map_hypothesis_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HypothesisRecord> {
     Ok(HypothesisRecord {
         hypothesis_id: r.get(0)?,
@@ -1300,6 +1408,7 @@ fn map_hypothesis_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HypothesisRecor
     })
 }
 
+/// Map a 9-column `external_runners` SQLite row into a typed `ExternalRunnerRecord`.
 fn map_runner_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExternalRunnerRecord> {
     let args_raw: String = r.get(3)?;
     let fixed_args: Vec<String> = serde_json::from_str(&args_raw).unwrap_or_default();
@@ -1318,6 +1427,7 @@ fn map_runner_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExternalRunnerRecor
     })
 }
 
+/// Map a 12-column `strategy_runs` SQLite projection into a typed `StrategyRunSummary`.
 fn map_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StrategyRunSummary> {
     Ok(StrategyRunSummary {
         run_id: r.get(0)?,

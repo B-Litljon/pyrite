@@ -1,11 +1,30 @@
 # Pyrite — Standalone Pure-Rust & React Strategy Falsification Workbench
-# Copy to pyrite.toml and point to your local build-A-bot / vault paths.
+# Copy to `pyrite.toml` and point to your local build-A-bot / vault paths.
 # Overridable via PYRITE_BAB_ROOT, PYRITE_VAULT_ROOT, and PYRITE_BIND_ADDR.
 
+# Read-only reference path to build-A-bot (for legacy research artifacts & intraday CSV vaults).
 bab_root = "~/mystuf/development/build-A-bot"
+
+# Read-only root directory holding blinded Parquet market vaults and legacy trial_ledger.sqlite3.
 vault_root = "/mnt/storage/mystuf/oos_vault/build-A-bot"
+
+# Loopback HTTP/WebSocket/MCP bind address (isolated from build-A-bot's port 8787).
 bind_addr = "127.0.0.1:8788"
+
+# Local SQLite persistence file (drawings, layouts, DSL strategies, hypotheses, DSR ledger, runners).
 db_path = "state/pyrite.db"
+
+# Append-only audit log recording any explicit OOS-1 / OOS-2 blinding override.
 oos_audit_log = "state/oos_audit.log"
+
+# Folder holding hypothesis notes and external backtest artifacts.
 experiments_dir = "experiments"
+
+# Path to compiled Vite + React frontend assets.
 frontend_dist = "frontend/dist"
+
+# Directory for IS-clamped feature Parquet exports + SHA-256 manifests (default: "state/exports").
+# exports_dir = "state/exports"
+
+# Maximum subprocess execution timeout in seconds for external ML runners (default: 300).
+# canary_timeout_secs = 300

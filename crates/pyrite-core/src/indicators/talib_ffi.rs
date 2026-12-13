@@ -1,3 +1,28 @@
+//! Runtime `dlopen` FFI reflection wrapper exposing all 158 native C TA-Lib indicators causally.
+//!
+//! # Plain-English Role
+//! Technical researchers expect the full industry-standard C TA-Lib suite (Bollinger Bands, MACD,
+//! Stochastic, ADX, Hilbert Transform cycles, 61 candlestick patterns, linear regression, and math
+//! transforms) at native C speed, without forcing `cargo build` or CI machines without `ta-lib-devel`
+//! installed to fail at link time. This module loads `libta_lib.so` (or `libta_lib.dylib`) dynamically
+//! at runtime via `dlopen`, introspects TA-Lib's own `ta_abstract.h` metadata tables to auto-generate
+//! parameter schemas and chart styles, and evaluates every function with strict causal index alignment.
+//!
+//! # Exact Mechanism
+//! 1. **Zero-Link-Breakage Loading (`load_talib_api`)**: Uses `OnceLock` to probe `PYRITE_TALIB_PATH`
+//!    and standard system library paths via `libc::dlopen(..., RTLD_NOW | RTLD_LOCAL)`, calls
+//!    `TA_Initialize()`, and resolves 20 `TA_*` reflection/execution symbols with `dlsym`. If absent,
+//!    `discover_talib_indicators` returns an empty `Vec` gracefully.
+//! 2. **Abstract Metadata Reflection (`discover_talib_indicators` / `inspect_func`)**: Iterates all
+//!    TA-Lib groups (`TA_GroupTableAlloc`) and function tables (`TA_FuncTableAlloc`), reading
+//!    `TA_FuncInfo`, input specs, optional parameter ranges/lists (clamping TA-Lib's `+/- 100_000`
+//!    sentinel limits to ergonomic UI slider bounds while preserving legal C ranges), and output flags
+//!    (`TA_FUNC_FLG_OVERLAP` -> `PriceOverlay`, `TA_OUT_HISTO` / `TA_OUT_PATTERN_*` -> `Histogram`).
+//! 3. **Zero-Lookahead Execution (`TaLibIndicator::compute`)**: Allocates an RAII-freed `TA_ParamHolder`
+//!    (`ParamHolderGuard`), binds optional parameters, checks `TA_GetLookback`, wires contiguous OHLCV
+//!    buffers, invokes `TA_CallFunc(holder, 0, n - 1, &mut out_beg_idx, &mut out_nb_elem)`, and places
+//!    each C output sample `k` at bar index `out_beg_idx + k` while leaving `[0..out_beg_idx]` as `None`.
+
 use crate::indicators::{
     param_f64, param_i64, Indicator, IndicatorOutput, IndicatorPlacement, IndicatorPoint,
     IndicatorSeries, ParamSchema, ParamType, SeriesStyle,
@@ -9,33 +34,52 @@ use serde_json::{json, Value};
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, OnceLock};
 
+/// TA-Lib `TA_RetCode` status indicating success (`0`).
 const TA_SUCCESS: c_int = 0;
 
+/// `TA_FuncFlags` bit (`0x01000000`) marking indicators whose outputs share the price scale (`PriceOverlay`).
 const TA_FUNC_FLG_OVERLAP: c_int = 0x0100_0000;
 
+/// `TA_InputParameterType` enum discriminant for multi-array OHLCV price inputs (`inPriceOHLCV`).
 const TA_INPUT_PRICE: c_int = 0;
+/// `TA_InputParameterType` enum discriminant for a single `f64` series input (`inReal`).
 const TA_INPUT_REAL: c_int = 1;
+/// `TA_InputParameterType` enum discriminant for an `i32` series input (`inInteger`).
 const TA_INPUT_INTEGER: c_int = 2;
 
+/// `TA_OptInputParameterType` discriminant for a continuous `[min, max]` floating-point option.
 const TA_OPTIN_REAL_RANGE: c_int = 0;
+/// `TA_OptInputParameterType` discriminant for a discrete enumerated floating-point option list.
 const TA_OPTIN_REAL_LIST: c_int = 1;
+/// `TA_OptInputParameterType` discriminant for a continuous `[min, max]` integer option (e.g. `optInTimePeriod`).
 const TA_OPTIN_INTEGER_RANGE: c_int = 2;
+/// `TA_OptInputParameterType` discriminant for an enumerated integer option list (e.g. `optInMAType`).
 const TA_OPTIN_INTEGER_LIST: c_int = 3;
 
+/// `TA_OutputParameterType` discriminant for `double*` output buffers (`outReal*`).
 const TA_OUTPUT_REAL: c_int = 0;
+/// `TA_OutputParameterType` discriminant for `int*` output buffers (`outInteger*`, e.g. `CDL*` patterns).
 const TA_OUTPUT_INTEGER: c_int = 1;
 
+/// `TA_OutputFlags` bit requesting a dotted line trace.
 const TA_OUT_DOT_LINE: c_int = 0x0000_0002;
+/// `TA_OutputFlags` bit requesting a dashed line trace (e.g. Bollinger upper/lower bands).
 const TA_OUT_DASH_LINE: c_int = 0x0000_0004;
+/// `TA_OutputFlags` bit requesting a histogram trace (e.g. `outMACDHist`).
 const TA_OUT_HISTO: c_int = 0x0000_0010;
+/// `TA_OutputFlags` bit marking boolean candlestick pattern detections.
 const TA_OUT_PATTERN_BOOL: c_int = 0x0000_0020;
+/// `TA_OutputFlags` bit marking bullish (`+100`) / bearish (`-100`) candlestick pattern outputs.
 const TA_OUT_PATTERN_BULL_BEAR: c_int = 0x0000_0040;
+/// `TA_OutputFlags` bit marking candlestick pattern strength outputs (`+/-100`, `+/-200`).
 const TA_OUT_PATTERN_STRENGTH: c_int = 0x0000_0080;
 
+/// Default multi-series stroke color cycle for multi-output TA-Lib indicators.
 const SERIES_PALETTE: &[&str] = &[
     "#38bdf8", "#f59e0b", "#a78bfa", "#22c55e", "#f43f5e", "#06b6d4",
 ];
 
+/// C ABI mirror of `TA_StringTable` returned by `TA_GroupTableAlloc` and `TA_FuncTableAlloc`.
 #[repr(C)]
 struct TaStringTable {
     size: c_uint,
@@ -43,6 +87,7 @@ struct TaStringTable {
     hidden_data: *mut c_void,
 }
 
+/// C ABI mirror of `TA_FuncInfo` from `ta_abstract.h`.
 #[repr(C)]
 struct TaFuncInfo {
     name: *const c_char,
@@ -56,6 +101,7 @@ struct TaFuncInfo {
     handle: *const c_void,
 }
 
+/// C ABI mirror of `TA_RealRange` describing min/max/precision bounds for `TA_OPTIN_REAL_RANGE`.
 #[repr(C)]
 struct TaRealRange {
     min: c_double,
@@ -66,6 +112,7 @@ struct TaRealRange {
     suggested_increment: c_double,
 }
 
+/// C ABI mirror of `TA_IntegerRange` describing min/max bounds for `TA_OPTIN_INTEGER_RANGE`.
 #[repr(C)]
 struct TaIntegerRange {
     min: c_int,
@@ -75,30 +122,35 @@ struct TaIntegerRange {
     suggested_increment: c_int,
 }
 
+/// C ABI mirror of `TA_RealDataPair` inside a `TA_RealList`.
 #[repr(C)]
 struct TaRealDataPair {
     value: c_double,
     string: *const c_char,
 }
 
+/// C ABI mirror of `TA_IntegerDataPair` inside a `TA_IntegerList` (such as `TA_MAType` enum names).
 #[repr(C)]
 struct TaIntegerDataPair {
     value: c_int,
     string: *const c_char,
 }
 
+/// C ABI mirror of `TA_RealList` for discrete float options.
 #[repr(C)]
 struct TaRealList {
     data: *const TaRealDataPair,
     nb_element: c_uint,
 }
 
+/// C ABI mirror of `TA_IntegerList` for discrete integer options.
 #[repr(C)]
 struct TaIntegerList {
     data: *const TaIntegerDataPair,
     nb_element: c_uint,
 }
 
+/// C ABI mirror of `TA_InputParameterInfo` describing a required data array slot.
 #[repr(C)]
 struct TaInputParameterInfo {
     param_type: c_int,
@@ -106,6 +158,7 @@ struct TaInputParameterInfo {
     flags: c_int,
 }
 
+/// C ABI mirror of `TA_OptInputParameterInfo` describing a tunable optional parameter.
 #[repr(C)]
 struct TaOptInputParameterInfo {
     param_type: c_int,
@@ -118,6 +171,7 @@ struct TaOptInputParameterInfo {
     help_file: *const c_char,
 }
 
+/// C ABI mirror of `TA_OutputParameterInfo` describing an output array slot and its plot flags.
 #[repr(C)]
 struct TaOutputParameterInfo {
     param_type: c_int,
@@ -160,6 +214,7 @@ type FnGetLookback = unsafe extern "C" fn(*const c_void, *mut c_int) -> c_int;
 type FnCallFunc =
     unsafe extern "C" fn(*const c_void, c_int, c_int, *mut c_int, *mut c_int) -> c_int;
 
+/// Process-lifetime vtable of dynamically resolved C TA-Lib abstract interface function pointers.
 struct TaLibApi {
     _lib_handle: *mut c_void,
     group_table_alloc: FnGroupTableAlloc,
@@ -188,8 +243,10 @@ struct TaLibApi {
 unsafe impl Send for TaLibApi {}
 unsafe impl Sync for TaLibApi {}
 
+/// Singleton slot caching the dynamically opened C TA-Lib vtable (or `None` when not installed).
 static TALIB_API: OnceLock<Option<TaLibApi>> = OnceLock::new();
 
+/// Look up a named C symbol inside `lib` via `libc::dlsym` and reinterpret it as function pointer `T`.
 unsafe fn load_sym<T>(lib: *mut c_void, name: &str) -> Option<T> {
     let cname = CString::new(name).ok()?;
     let ptr = libc::dlsym(lib, cname.as_ptr());
@@ -199,6 +256,7 @@ unsafe fn load_sym<T>(lib: *mut c_void, name: &str) -> Option<T> {
     Some(std::mem::transmute_copy(&ptr))
 }
 
+/// Attempt once per process to `dlopen` `libta_lib`, run `TA_Initialize()`, and populate `TaLibApi`.
 fn load_talib_api() -> Option<&'static TaLibApi> {
     TALIB_API
         .get_or_init(|| unsafe {
@@ -272,6 +330,7 @@ fn load_talib_api() -> Option<&'static TaLibApi> {
         .as_ref()
 }
 
+/// RAII drop guard ensuring `TA_ParamHolderFree` always releases C heap memory on early return or error.
 struct ParamHolderGuard {
     api: &'static TaLibApi,
     ptr: *mut c_void,
@@ -287,6 +346,7 @@ impl Drop for ParamHolderGuard {
     }
 }
 
+/// Convert a nullable NUL-terminated C string pointer into an owned UTF-8 `String` (empty if null).
 unsafe fn cstr_to_string(ptr: *const c_char) -> String {
     if ptr.is_null() {
         return String::new();
@@ -294,6 +354,7 @@ unsafe fn cstr_to_string(ptr: *const c_char) -> String {
     CStr::from_ptr(ptr).to_string_lossy().into_owned()
 }
 
+/// Reflected metadata for a required TA-Lib input array slot (`inPriceOHLCV`, `inReal*`, `inPeriods`).
 #[derive(Debug, Clone)]
 struct TaInputSpec {
     index: c_uint,
@@ -301,6 +362,7 @@ struct TaInputSpec {
     param_name: String,
 }
 
+/// Reflected C legal domain and default value for an optional TA-Lib parameter.
 #[derive(Debug, Clone)]
 enum TaOptSpecKind {
     Integer {
@@ -315,6 +377,7 @@ enum TaOptSpecKind {
     },
 }
 
+/// Reflected optional TA-Lib input pairing its slot index, JSON key, UI `ParamSchema`, and C domain bounds.
 #[derive(Debug, Clone)]
 struct TaOptInputSpec {
     index: c_uint,
@@ -323,6 +386,7 @@ struct TaOptInputSpec {
     kind: TaOptSpecKind,
 }
 
+/// Reflected TA-Lib output buffer slot (`outReal*` or `outInteger*`) and plot style flags.
 #[derive(Debug, Clone)]
 struct TaOutputSpec {
     index: c_uint,
@@ -331,6 +395,7 @@ struct TaOutputSpec {
     flags: c_int,
 }
 
+/// Dynamically reflected native C TA-Lib indicator implementing Pyrite's `Indicator` trait.
 pub struct TaLibIndicator {
     id: String,
     ta_name: String,
@@ -346,6 +411,7 @@ pub struct TaLibIndicator {
     reference_lines: Vec<f64>,
 }
 
+/// Select standard horizontal sub-pane guide lines for well-known TA-Lib oscillators and candlestick patterns.
 fn default_reference_lines(ta_name: &str, group: &str) -> Vec<f64> {
     if group == "Pattern Recognition" || ta_name.starts_with("CDL") {
         return vec![0.0];
@@ -362,6 +428,7 @@ fn default_reference_lines(ta_name: &str, group: &str) -> Vec<f64> {
     }
 }
 
+/// Strip TA-Lib's `"optIn"` prefix and lowercase the parameter name into a clean JSON key (e.g. `"optInTimePeriod"` -> `"timeperiod"`).
 fn clean_param_key(raw: &str, idx: c_uint) -> String {
     let trimmed = raw
         .strip_prefix("optIn")
@@ -375,6 +442,7 @@ fn clean_param_key(raw: &str, idx: c_uint) -> String {
     }
 }
 
+/// Strip TA-Lib's `"out"` prefix from output names, substituting the indicator name for generic `"outReal"` / `"outInteger"` slots.
 fn clean_output_label(raw: &str, ta_name: &str, idx: usize) -> String {
     let stripped = raw
         .strip_prefix("out")
@@ -391,6 +459,7 @@ fn clean_output_label(raw: &str, ta_name: &str, idx: usize) -> String {
     }
 }
 
+/// Reflect a single TA-Lib function by uppercase name (`ta_name`, e.g. `"BBANDS"`, `"MACD"`, `"CDLENGULFING"`) into a `TaLibIndicator`.
 fn inspect_func(api: &'static TaLibApi, ta_name: &str) -> Option<TaLibIndicator> {
     let ta_name_c = CString::new(ta_name).ok()?;
     let mut handle: *const c_void = std::ptr::null();
@@ -943,6 +1012,8 @@ impl Indicator for TaLibIndicator {
                     )
                 },
                 TA_INPUT_REAL => {
+                    // Route `MAVP`'s variable-period array to `periods_buf`, two-series functions
+                    // (`BETA`, `CORREL`, `MULT`, `SUB`, etc.) to `(high, low)`, and single-series functions to `close`.
                     let ptr = if inp.param_name == "inPeriods" {
                         periods_buf.as_ptr()
                     } else if self.real_input_count == 2 && inp.param_name == "inReal0" {
@@ -1049,6 +1120,9 @@ impl Indicator for TaLibIndicator {
         let count = out_nb_elem.max(0) as usize;
 
         // 5. Align outputs strictly at [beg .. beg + count] (zero lookahead!)
+        // TA-Lib left-packs valid samples starting at `out_buf[0]`, where `out_buf[0]` corresponds to
+        // input bar `out_beg_idx`. Placing `out_buf[k]` at `points[beg + k]` (and leaving `0..beg` as `None`)
+        // prevents shifting future values backward by `lookback` bars.
         let mut series = Vec::with_capacity(self.outputs.len());
         for (i, (out, buf)) in self.outputs.iter().zip(out_bufs.iter()).enumerate() {
             let label = clean_output_label(&out.param_name, &self.ta_name, i);
@@ -1128,6 +1202,7 @@ impl Indicator for TaLibIndicator {
     }
 }
 
+/// Map TA-Lib output bitflags (`TA_OUT_HISTO`, `TA_OUT_PATTERN_*`, `TA_OUT_DASH_LINE`, `TA_OUT_DOT_LINE`) to a `SeriesStyle`.
 fn output_style(flags: c_int, idx: usize) -> SeriesStyle {
     let is_histo = (flags
         & (TA_OUT_HISTO

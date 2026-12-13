@@ -1,7 +1,38 @@
+//! Core Axum HTTP, WebSocket, and Model Context Protocol (`MCP`) server library for Pyrite.
+//!
+//! In plain English, `pyrite-server` wires together `pyrite-core`'s blinded market-data vaults,
+//! 167 causal technical/microstructure indicators, native & JSON-DSL strategy engines, SQLite
+//! persistence (`db`), causal candlestick replay (`replay`), drop-shock news forensics (`news`),
+//! isolated external ML subprocess execution (`runner_exec`), and 18-tool JSON-RPC 2.0 MCP dispatch
+//! (`mcp`) behind a single local Axum `Router`.
+//!
+//! # Security & Statistical Blinding Guarantees
+//!
+//! - **Drive-by browser CSRF & DNS-rebinding defense (`loopback_origin_guard` + `CorsLayer`):**
+//!   Every HTTP and WebSocket upgrade request passes through `loopback_origin_guard`, which blocks
+//!   any request carrying `Sec-Fetch-Site: cross-site` (`403 Forbidden`) and rejects any HTTP
+//!   `Origin` header whose host is not `127.0.0.1`, `localhost`, or `[::1]`. Malicious third-party
+//!   tabs open in the user's browser cannot trigger local runner executions or mutate SQLite state,
+//!   while local CLI scripts and MCP clients (which omit browser `Origin` headers) work normally.
+//! - **Hard In-Sample (`IS`) blinding across all chart & export endpoints:** `/api/bars`,
+//!   `/api/indicators/compute`, `/api/export/features`, `/api/investigate/drop`, and `/api/ws/replay`
+//!   all load vault data with `oos_override = None`, keeping Out-of-Sample holdout bars sealed away
+//!   from interactive charting and feature engineering.
+//! - **Pre-execution hypothesis budget enforcement & unified DSR ledger:** Every evaluation route
+//!   (`/api/custom-strategies/run`, `/api/falsification/run`, `/api/experiments/external`, and
+//!   `/api/experiments/run-external`) reserves a hypothesis trial slot *before* running the model
+//!   (mapping exhausted budgets to `409 Conflict`) and records its baseline selection Sharpe into
+//!   `dsr_trials` alongside imported legacy `build-A-bot` trials.
+
+/// Embedded SQLite schema, runner path sandbox, hypothesis budgets, and unified DSR ledger.
 pub mod db;
+/// Built-in 18-tool JSON-RPC 2.0 Model Context Protocol (`MCP`) server (`POST /mcp` & `--mcp-stdio`).
 pub mod mcp;
+/// In-Sample blinded market drop investigator combining causal indicators, macro shocks, and Google News RSS.
 pub mod news;
+/// Causal bar-by-bar WebSocket replay state machine (`/api/ws/replay`).
 pub mod replay;
+/// Sandboxed external CLI runner subprocess pipeline and 2-probe Truncated-Prefix Canary auditor.
 pub mod runner_exec;
 
 use axum::{
@@ -37,16 +68,24 @@ use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
+/// Shared, cheaply `Clone`-able server state injected into all Axum handlers and MCP dispatches.
 #[derive(Clone)]
 pub struct AppState {
+    /// Immutable runtime configuration loaded from `pyrite.toml`.
     pub config: Arc<PyriteConfig>,
+    /// Discovered market-data vaults enforcing In-Sample (`is_cutoff`) blinding by default.
     pub vaults: Arc<VaultEngine>,
+    /// Catalog of 167 causal indicators (Pyrite Core, `build-A-bot` features, and native C TA-Lib).
     pub indicators: Arc<IndicatorRegistry>,
+    /// Registry of built-in compiled pure-Rust benchmark and falsification strategies.
     pub strategies: Arc<StrategyRegistry>,
+    /// Thread-safe handle to Pyrite's WAL-mode SQLite persistence & DSR trial ledger.
     pub db: PyriteDb,
 }
 
 impl AppState {
+    /// Discover blinded vaults, open/migrate SQLite, idempotently import legacy `build-A-bot`
+    /// baseline selection trials for accurate `DSR` `N`, and initialize default registries.
     pub fn from_config(config: PyriteConfig) -> anyhow::Result<Self> {
         let vaults = VaultEngine::discover(&config)?;
         let db = PyriteDb::open(&config.db_path)?;
@@ -64,6 +103,8 @@ impl AppState {
     }
 }
 
+/// Build the full Axum `Router` hosting `/api/*`, `POST /mcp`, loopback CSRF middleware, CORS,
+/// and optional static SPA fallback serving `frontend_dist` (`index.html`).
 pub fn build_router(state: AppState) -> Router {
     let frontend_dist = state.config.frontend_dist.clone();
     let index_html = frontend_dist.join("index.html");
@@ -111,6 +152,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/layout", get(get_layout_handler).put(save_layout_handler))
         .route("/ws/replay", get(ws_replay_handler));
 
+    // Restrict CORS strictly to loopback origins on default port 8788 plus the active bind port.
     let port = state
         .config
         .bind_addr
@@ -144,6 +186,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn(loopback_origin_guard))
         .layer(cors);
 
+    // Serve the compiled React SPA when `frontend_dist/index.html` exists on disk.
     if frontend_dist.is_dir() && index_html.is_file() {
         let serve = ServeDir::new(frontend_dist).not_found_service(ServeFile::new(index_html));
         app = app.fallback_service(serve);
@@ -152,6 +195,8 @@ pub fn build_router(state: AppState) -> Router {
     app
 }
 
+/// Return `true` iff an HTTP `Origin` header value has `http://` or `https://` scheme and its exact
+/// host is `127.0.0.1`, `localhost`, or IPv6 `[::1]` (with or without an explicit `:port`).
 fn is_loopback_http_origin(origin: &str) -> bool {
     let Some(rest) = origin
         .strip_prefix("http://")
@@ -160,9 +205,11 @@ fn is_loopback_http_origin(origin: &str) -> bool {
         return false;
     };
     let host_port = rest.split('/').next().unwrap_or("");
+    // Handle bracketed IPv6 loopback (`[::1]` or `[::1]:<port>`).
     if let Some(v6) = host_port.strip_prefix('[') {
         return v6.starts_with("::1]") && (v6.len() == 4 || v6[4..].starts_with(':'));
     }
+    // Exact host comparison prevents subdomain prefix spoofing such as `localhost.attacker.tld`.
     let host = host_port.split(':').next().unwrap_or("");
     matches!(host, "127.0.0.1" | "localhost")
 }
@@ -170,6 +217,7 @@ fn is_loopback_http_origin(origin: &str) -> bool {
 /// Reject browser cross-origin drive-by requests (`Sec-Fetch-Site: cross-site` or non-loopback `Origin`)
 /// while allowing local CLI / MCP requests that omit browser `Origin` headers (B1).
 async fn loopback_origin_guard(req: Request, next: Next) -> impl IntoResponse {
+    // 1. Modern Fetch Metadata defense: block cross-site browser requests even on simple form POSTs.
     if let Some(sfs) = req
         .headers()
         .get("sec-fetch-site")
@@ -184,6 +232,7 @@ async fn loopback_origin_guard(req: Request, next: Next) -> impl IntoResponse {
         }
     }
 
+    // 2. Origin allowlist defense: when `Origin` is present, require an exact loopback host.
     if let Some(orig_hdr) = req.headers().get(header::ORIGIN) {
         let ok = orig_hdr
             .to_str()
@@ -201,6 +250,8 @@ async fn loopback_origin_guard(req: Request, next: Next) -> impl IntoResponse {
     next.run(req).await
 }
 
+/// `GET /api/health` — liveness probe reporting server version, bind address, discovered vault
+/// count, OOS audit log entry count, and pure-Rust runtime status.
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let vault_count = state.vaults.list_vaults().len();
     let audit_entries = count_oos_audit_entries(&state.config.oos_audit_log);
@@ -215,10 +266,12 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+/// `GET /api/vaults` — list all discovered market-data vaults, symbols, timeframes, and IS cutoffs.
 async fn list_vaults_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.vaults.list_vaults())
 }
 
+/// Query string parameters for `GET /api/bars`.
 #[derive(Deserialize)]
 struct BarsQuery {
     vault_id: String,
@@ -231,10 +284,13 @@ struct BarsQuery {
     end: Option<String>,
 }
 
+/// Serde default timeframe (`"1d"`) for chart and strategy requests.
 fn default_tf() -> String {
     "1d".to_string()
 }
 
+/// `GET /api/bars` — load OHLCV bars for `(vault_id, symbol, timeframe)` strictly truncated at the
+/// vault's In-Sample (`is_cutoff`) ceiling (`oos_override = None`).
 async fn bars_handler(
     State(state): State<AppState>,
     Query(q): Query<BarsQuery>,
@@ -264,10 +320,12 @@ async fn bars_handler(
     }
 }
 
+/// `GET /api/indicators/catalog` — list metadata and parameter schemas for all 167 causal indicators.
 async fn indicator_catalog_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.indicators.catalog())
 }
 
+/// JSON request body for `POST /api/indicators/compute`.
 #[derive(Deserialize)]
 struct IndicatorComputePayload {
     vault_id: String,
@@ -277,6 +335,7 @@ struct IndicatorComputePayload {
     instances: Vec<IndicatorInstanceRequest>,
 }
 
+/// `POST /api/indicators/compute` — evaluate one or more causal indicators over strictly IS-blinded bars.
 async fn indicator_compute_handler(
     State(state): State<AppState>,
     Json(payload): Json<IndicatorComputePayload>,
@@ -300,6 +359,8 @@ async fn indicator_compute_handler(
     }
 }
 
+/// `GET /api/strategies/catalog` — return metadata for all built-in pure-Rust strategies merged
+/// with valid user/LLM-saved custom JSON-DSL strategies from SQLite.
 async fn strategy_catalog_handler(State(state): State<AppState>) -> impl IntoResponse {
     let mut list = state.strategies.catalog();
     if let Ok(customs) = state.db.list_custom_strategies() {
@@ -312,6 +373,7 @@ async fn strategy_catalog_handler(State(state): State<AppState>) -> impl IntoRes
     Json(list)
 }
 
+/// `GET /api/custom-strategies` — return saved SQLite custom JSON-DSL strategies plus starter presets.
 async fn list_custom_strategies_handler(State(state): State<AppState>) -> impl IntoResponse {
     match state.db.list_custom_strategies() {
         Ok(saved) => Json(json!({
@@ -327,6 +389,8 @@ async fn list_custom_strategies_handler(State(state): State<AppState>) -> impl I
     }
 }
 
+/// `POST /api/custom-strategies` — sanitize `spec.id`, validate indicator references & rule expressions,
+/// and upsert the custom JSON-DSL strategy into SQLite.
 async fn upsert_custom_strategy_handler(
     State(state): State<AppState>,
     Json(mut spec): Json<DslStrategySpec>,
@@ -345,6 +409,7 @@ async fn upsert_custom_strategy_handler(
     }
 }
 
+/// `DELETE /api/custom-strategies/:id` — remove a saved custom JSON-DSL strategy from SQLite.
 async fn delete_custom_strategy_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -359,6 +424,7 @@ async fn delete_custom_strategy_handler(
     }
 }
 
+/// JSON request body for `POST /api/custom-strategies/run`.
 #[derive(Deserialize)]
 struct RunCustomStrategyPayload {
     pub vault_id: String,
@@ -374,6 +440,9 @@ struct RunCustomStrategyPayload {
     pub hypothesis_id: Option<String>,
 }
 
+/// `POST /api/custom-strategies/run` — validate an inline JSON-DSL strategy, pre-reserve its
+/// hypothesis trial slot, optionally save it, run Pyrite's IS-blinded falsification suite, and
+/// record the result in `strategy_runs`, `dsr_trials`, and `experiment_results`.
 async fn run_custom_strategy_handler(
     State(state): State<AppState>,
     Json(mut payload): Json<RunCustomStrategyPayload>,
@@ -382,6 +451,7 @@ async fn run_custom_strategy_handler(
     if let Err(e) = validate_dsl_spec(&payload.spec, &state.indicators) {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response();
     }
+    // Atomically reserve 1 hypothesis trial slot pre-run; map exhausted budgets to 409 Conflict.
     let reserved = match state
         .db
         .reserve_hypothesis_trial(payload.hypothesis_id.as_deref())
@@ -412,6 +482,7 @@ async fn run_custom_strategy_handler(
     let db = state.db.clone();
 
     let res = tokio::task::spawn_blocking(move || {
+        // Snapshot prior vault selection SRs BEFORE recording this trial for honest DSR N & variance.
         let hist_srs = db.list_vault_selection_srs(&payload.vault_id)?;
         let compiled = DslCompiledStrategy::new(payload.spec.clone(), inds)?;
         let req = FalsificationRunRequest {
@@ -467,10 +538,14 @@ async fn run_custom_strategy_handler(
     }
 }
 
+/// `POST /api/falsification/run` — pre-reserve a hypothesis trial slot, execute a built-in Rust
+/// strategy or saved custom DSL strategy on IS-blinded vault data using historical vault `DSR` SRs,
+/// and persist the run summary, DSR trial, and full autopsy.
 async fn run_falsification_handler(
     State(state): State<AppState>,
     Json(req): Json<FalsificationRunRequest>,
 ) -> impl IntoResponse {
+    // Atomically reserve 1 hypothesis trial slot pre-run; map exhausted budgets to 409 Conflict.
     let reserved = match state
         .db
         .reserve_hypothesis_trial(req.hypothesis_id.as_deref())
@@ -492,6 +567,7 @@ async fn run_falsification_handler(
     let db = state.db.clone();
 
     let res = tokio::task::spawn_blocking(move || {
+        // Snapshot prior vault selection SRs BEFORE recording this trial for honest DSR N & variance.
         let hist_srs = db.list_vault_selection_srs(&req.vault_id)?;
         let (run, source) = if let Some(strat) = strats.get(&req.strategy_id) {
             (
@@ -547,10 +623,14 @@ async fn run_falsification_handler(
     }
 }
 
+/// `POST /api/experiments/external` — pre-reserve a hypothesis trial slot and evaluate pre-computed
+/// bar-by-bar external model weights strictly within IS bounds (marked `external_unverified` because
+/// direct weight uploads bypass the 2-probe CLI Truncated-Prefix Canary).
 async fn submit_external_experiment_handler(
     State(state): State<AppState>,
     Json(req): Json<ExternalExperimentRequest>,
 ) -> impl IntoResponse {
+    // Atomically reserve 1 hypothesis trial slot pre-run; map exhausted budgets to 409 Conflict.
     let reserved = match state
         .db
         .reserve_hypothesis_trial(req.hypothesis_id.as_deref())
@@ -570,6 +650,7 @@ async fn submit_external_experiment_handler(
     let db = state.db.clone();
 
     let res = tokio::task::spawn_blocking(move || {
+        // Pass `canary_override = None` so unverified raw weight uploads cannot pass the Canary gate.
         let hist_srs = db.list_vault_selection_srs(&req.vault_id)?;
         let run = evaluate_external_experiment_with_options(
             &vaults,
@@ -610,6 +691,8 @@ async fn submit_external_experiment_handler(
     }
 }
 
+/// `POST /api/export/features` — export IS-blinded OHLCV bars plus requested causal indicators to
+/// a local Parquet file alongside a SHA-256-verified JSON manifest (Single Feature Truth exporter).
 async fn export_features_handler(
     State(state): State<AppState>,
     Json(req): Json<FeatureExportRequest>,
@@ -632,12 +715,14 @@ async fn export_features_handler(
     }
 }
 
+/// Query parameters for `GET /api/hypotheses`.
 #[derive(Deserialize)]
 struct HypothesesQuery {
     #[serde(default)]
     vault_id: Option<String>,
 }
 
+/// `GET /api/hypotheses` — list pre-registered research hypotheses and remaining trial budgets.
 async fn list_hypotheses_handler(
     State(state): State<AppState>,
     Query(q): Query<HypothesesQuery>,
@@ -652,6 +737,7 @@ async fn list_hypotheses_handler(
     }
 }
 
+/// `POST /api/hypotheses` — pre-register a new `OPEN` research hypothesis with a fixed trial cap.
 async fn open_hypothesis_handler(
     State(state): State<AppState>,
     Json(req): Json<OpenHypothesisRequest>,
@@ -662,16 +748,19 @@ async fn open_hypothesis_handler(
     }
 }
 
+/// JSON body for `POST /api/hypotheses/:id/close`.
 #[derive(Deserialize)]
 struct CloseHypothesisPayload {
     #[serde(default = "default_close_status")]
     status: String,
 }
 
+/// Serde default terminal status (`"ARCHIVED"`) when closing a hypothesis.
 fn default_close_status() -> String {
     "ARCHIVED".to_string()
 }
 
+/// `POST /api/hypotheses/:id/close` — seal a hypothesis as `FALSIFIED`, `ARCHIVED`, or `EXHAUSTED`.
 async fn close_hypothesis_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -683,6 +772,7 @@ async fn close_hypothesis_handler(
     }
 }
 
+/// `GET /api/runners` — list all registered language-agnostic external CLI ML runners.
 async fn list_runners_handler(State(state): State<AppState>) -> impl IntoResponse {
     match state.db.list_external_runners() {
         Ok(rows) => Json(rows).into_response(),
@@ -694,6 +784,7 @@ async fn list_runners_handler(State(state): State<AppState>) -> impl IntoRespons
     }
 }
 
+/// `POST /api/runners` — sandbox-validate and register/update an external CLI runner in SQLite.
 async fn upsert_runner_handler(
     State(state): State<AppState>,
     Json(spec): Json<ExternalRunnerSpec>,
@@ -707,6 +798,7 @@ async fn upsert_runner_handler(
     }
 }
 
+/// `DELETE /api/runners/:id` — remove a registered external CLI runner by `runner_id`.
 async fn delete_runner_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -721,6 +813,9 @@ async fn delete_runner_handler(
     }
 }
 
+/// `POST /api/experiments/run-external` — run the full Phase 2C external runner pipeline (atomic
+/// budget reservation, SHA-256 IS feature export, isolated subprocess execution, Gate-first 2-probe
+/// Truncated-Prefix Canary, and unified DSR + autopsy persistence).
 async fn run_external_runner_handler(
     State(state): State<AppState>,
     Json(req): Json<RunExternalRunnerRequest>,
@@ -738,6 +833,7 @@ async fn run_external_runner_handler(
     }
 }
 
+/// `GET /api/experiments/:run_id` — fetch a complete stored `FalsificationRunResult` autopsy for GUI visualization.
 async fn get_experiment_handler(
     State(state): State<AppState>,
     AxumPath(run_id): AxumPath<String>,
@@ -757,6 +853,8 @@ async fn get_experiment_handler(
     }
 }
 
+/// `POST /api/investigate/drop` — run IS-blinded technical, macro-calendar, and Google News RSS
+/// drop forensics around a target candle date (with optional chart note auto-pinning).
 async fn investigate_drop_handler(
     State(state): State<AppState>,
     Json(req): Json<DropInvestigationRequest>,
@@ -767,6 +865,8 @@ async fn investigate_drop_handler(
     }
 }
 
+/// `GET /api/mcp/info` — return connection metadata (HTTP endpoint, `--mcp-stdio` command/args,
+/// protocol version, and tool names) so the GUI can render copy-paste MCP client configs.
 async fn mcp_info_handler(State(state): State<AppState>) -> impl IntoResponse {
     let tools = mcp_tool_definitions();
     let http_url = format!("http://{}/mcp", state.config.bind_addr);
@@ -785,6 +885,9 @@ async fn mcp_info_handler(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+/// `POST /mcp` — JSON-RPC 2.0 HTTP transport endpoint for Pyrite's 18-tool MCP server.
+///
+/// Replies `200 OK` with a JSON-RPC envelope for requests and `202 Accepted` for notifications.
 async fn mcp_http_handler(
     State(state): State<AppState>,
     Json(req): Json<JsonRpcRequest>,
@@ -795,6 +898,7 @@ async fn mcp_http_handler(
     }
 }
 
+/// Query parameters for `GET /api/falsification/runs`.
 #[derive(Deserialize)]
 struct RunsQuery {
     #[serde(default)]
@@ -803,10 +907,12 @@ struct RunsQuery {
     limit: usize,
 }
 
+/// Serde default row limit (`25`) for Recent Runs history queries.
 fn default_limit() -> usize {
     25
 }
 
+/// `GET /api/falsification/runs` — list up to `100` recent strategy run summaries from SQLite.
 async fn list_runs_handler(
     State(state): State<AppState>,
     Query(q): Query<RunsQuery>,
@@ -817,6 +923,7 @@ async fn list_runs_handler(
     }
 }
 
+/// `GET /api/artifacts` — discover legacy tournament/research JSON artifacts configured on disk.
 async fn list_artifacts_handler(State(state): State<AppState>) -> impl IntoResponse {
     let cfg = state.config.clone();
     match tokio::task::spawn_blocking(move || list_artifacts(&cfg)).await {
@@ -825,11 +932,13 @@ async fn list_artifacts_handler(State(state): State<AppState>) -> impl IntoRespo
     }
 }
 
+/// Query parameter `{ id }` for `GET /api/artifacts/load`.
 #[derive(Deserialize)]
 struct LoadArtifactQuery {
     id: String,
 }
 
+/// `GET /api/artifacts/load` — load and parse a single discovered research artifact by `id`.
 async fn load_artifact_handler(
     State(state): State<AppState>,
     Query(q): Query<LoadArtifactQuery>,
@@ -843,6 +952,7 @@ async fn load_artifact_handler(
     }
 }
 
+/// Chart scope query parameters `(vault_id, symbol, timeframe)` for `GET /api/drawings` and `DELETE /api/drawings`.
 #[derive(Deserialize)]
 struct DrawingsScopeQuery {
     vault_id: String,
@@ -850,6 +960,7 @@ struct DrawingsScopeQuery {
     timeframe: String,
 }
 
+/// `GET /api/drawings` — list persisted chart annotations/drawings for `(vault_id, symbol, timeframe)`.
 async fn list_drawings_handler(
     State(state): State<AppState>,
     Query(q): Query<DrawingsScopeQuery>,
@@ -860,6 +971,7 @@ async fn list_drawings_handler(
     }
 }
 
+/// `POST /api/drawings` — create or update a persisted chart drawing or pinned candle note in SQLite.
 async fn upsert_drawing_handler(
     State(state): State<AppState>,
     Json(drawing): Json<DrawingRecord>,
@@ -870,6 +982,7 @@ async fn upsert_drawing_handler(
     }
 }
 
+/// `DELETE /api/drawings/:id` — delete a single chart drawing by `id`.
 async fn delete_drawing_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -880,6 +993,7 @@ async fn delete_drawing_handler(
     }
 }
 
+/// `DELETE /api/drawings` — clear all drawings scoped to `(vault_id, symbol, timeframe)`.
 async fn clear_drawings_handler(
     State(state): State<AppState>,
     Query(q): Query<DrawingsScopeQuery>,
@@ -890,16 +1004,19 @@ async fn clear_drawings_handler(
     }
 }
 
+/// Query parameter `{ key }` for `GET /api/layout` and `PUT /api/layout`.
 #[derive(Deserialize)]
 struct LayoutQuery {
     #[serde(default = "default_layout_key")]
     key: String,
 }
 
+/// Serde default workspace layout key (`"default"`).
 fn default_layout_key() -> String {
     "default".to_string()
 }
 
+/// `GET /api/layout` — fetch a persisted UI workspace layout JSON object (or `null` if unset).
 async fn get_layout_handler(
     State(state): State<AppState>,
     Query(q): Query<LayoutQuery>,
@@ -911,6 +1028,7 @@ async fn get_layout_handler(
     }
 }
 
+/// `PUT /api/layout` — save a UI workspace layout JSON payload under `key` in SQLite.
 async fn save_layout_handler(
     State(state): State<AppState>,
     Query(q): Query<LayoutQuery>,
@@ -922,6 +1040,7 @@ async fn save_layout_handler(
     }
 }
 
+/// `GET /api/ws/replay` — upgrade an HTTP connection to a causal bar-by-bar replay WebSocket.
 async fn ws_replay_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,

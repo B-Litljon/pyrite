@@ -1,3 +1,36 @@
+//! Built-in 18-tool JSON-RPC 2.0 Model Context Protocol (`MCP`) server (`POST /mcp` and `--mcp-stdio`).
+//!
+//! In plain English, this module exposes Pyrite's entire quantitative falsification workbench to AI
+//! coding and research agents over the standard Model Context Protocol (`2024-11-05`). The exact
+//! same request dispatcher (`handle_mcp_request`) serves both HTTP `POST /mcp` requests on the live
+//! workbench server and headless newline-delimited JSON-RPC 2.0 streams over `stdin`/`stdout`
+//! (`run_mcp_stdio`).
+//!
+//! # Exposed Tool Groups (18 Tools Total)
+//!
+//! - **Blinded market data & causal indicators (4 tools):** `list_vaults`, `get_bars`,
+//!   `list_indicators`, `compute_indicators`.
+//! - **Native & JSON-DSL strategy falsification (3 tools):** `list_strategies`,
+//!   `create_dsl_strategy`, `run_falsification`.
+//! - **External ML feature export & Canary runner execution (5 tools):** `export_is_features`,
+//!   `submit_external_experiment`, `register_external_runner`, `list_external_runners`,
+//!   `run_external_runner`.
+//! - **Hypothesis pre-registration & trial-budget governance (3 tools):** `open_hypothesis`,
+//!   `list_hypotheses`, `close_hypothesis`.
+//! - **Drawdown forensics & live GUI chart annotation (3 tools):** `get_drawdown_events`,
+//!   `investigate_drop_news`, `pin_chart_note`.
+//!
+//! # Blinding & Anti-P-Hacking Guarantees
+//!
+//! - **Hard In-Sample (`IS`) ceiling on every agent query:** Every bar, indicator, feature-export,
+//!   backtest, chart-pin, and drop-news tool passes `oos_override = None` to `VaultEngine`. An LLM
+//!   agent cannot inspect Out-of-Sample holdout data through any MCP tool.
+//! - **Shared hypothesis budgets & unified DSR ledger:** Agent-triggered evaluations
+//!   (`run_falsification`, `submit_external_experiment`, `run_external_runner`) atomically reserve
+//!   a hypothesis trial slot *before* execution (`reserve_hypothesis_trial`) and append to SQLite
+//!   `dsr_trials`, ensuring automated LLM search pays the exact same Deflated Sharpe Ratio (`DSR`)
+//!   multiple-testing penalty as manual human runs.
+
 use crate::db::{DrawingPoint, DrawingRecord, OpenHypothesisRequest};
 use crate::news::{investigate_drop, DropInvestigationRequest};
 use crate::runner_exec::{run_external_runner_pipeline, RunExternalRunnerRequest};
@@ -18,8 +51,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// Negotiated Model Context Protocol specification version advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Inbound JSON-RPC 2.0 request or notification envelope (`id` is `None` for notifications).
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
     #[allow(dead_code)]
@@ -31,6 +66,7 @@ pub struct JsonRpcRequest {
     pub params: Value,
 }
 
+/// Outbound JSON-RPC 2.0 response envelope carrying either `result` or `error` (never both).
 #[derive(Debug, Serialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: &'static str,
@@ -41,6 +77,7 @@ pub struct JsonRpcResponse {
     pub error: Option<JsonRpcError>,
 }
 
+/// JSON-RPC 2.0 protocol-level error object (e.g., `-32700` parse error, `-32601` method not found).
 #[derive(Debug, Serialize)]
 pub struct JsonRpcError {
     pub code: i32,
@@ -50,6 +87,7 @@ pub struct JsonRpcError {
 }
 
 impl JsonRpcResponse {
+    /// Construct a successful JSON-RPC 2.0 response for request `id`.
     fn ok(id: Value, result: Value) -> Self {
         Self {
             jsonrpc: "2.0",
@@ -59,6 +97,7 @@ impl JsonRpcResponse {
         }
     }
 
+    /// Construct a JSON-RPC 2.0 error response with numeric `code` and human-readable `message`.
     fn err(id: Value, code: i32, message: impl Into<String>) -> Self {
         Self {
             jsonrpc: "2.0",
@@ -73,6 +112,7 @@ impl JsonRpcResponse {
     }
 }
 
+/// Return the JSON Schema catalog for all 18 Pyrite MCP tools served by `tools/list` and `/api/mcp/info`.
 pub fn mcp_tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -370,7 +410,11 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
     ]
 }
 
-/// Handle a single MCP JSON-RPC 2.0 request. Returns `None` for notifications (no `id`).
+/// Handle a single MCP JSON-RPC 2.0 request across HTTP (`POST /mcp`) or stdio (`--mcp-stdio`).
+///
+/// Returns `None` for JSON-RPC notifications (omitted `id`), allowing HTTP to reply `202 Accepted`
+/// and stdio to emit no response frame. Domain/validation errors during `tools/call` are returned
+/// inside a normal MCP tool result with `"isError": true` so LLM clients can self-correct.
 pub async fn handle_mcp_request(
     state: &AppState,
     req: JsonRpcRequest,
@@ -379,6 +423,7 @@ pub async fn handle_mcp_request(
     let id = req.id.clone().unwrap_or(Value::Null);
 
     match req.method.as_str() {
+        // Lifecycle notifications require no response frame per JSON-RPC 2.0 / MCP spec.
         "notifications/initialized" | "notifications/cancelled" => None,
         "ping" => {
             if is_notification {
@@ -453,6 +498,10 @@ pub async fn handle_mcp_request(
     }
 }
 
+/// Dispatch an individual MCP `tools/call` invocation by `name` against shared `AppState`.
+///
+/// Enforces IS blinding (`oos_override = None`), offloads blocking Polars/SQLite/falsification work
+/// to `tokio::task::spawn_blocking`, and enforces atomic hypothesis budget reservations before runs.
 async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<Value> {
     match name {
         "list_vaults" => {
@@ -485,6 +534,8 @@ async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
 
             let tf = Timeframe::parse(&timeframe)?;
             let vaults = state.vaults.clone();
+            // Load strictly IS-blinded bars (`oos_override = None`) on Tokio's blocking pool,
+            // then slice to the requested `limit` (`1..=2000`) so tool responses fit LLM context windows.
             let mut res = tokio::task::spawn_blocking(move || {
                 vaults.load_bars(&vault_id, &symbol, tf, start.as_deref(), end.as_deref(), None)
             })
@@ -560,6 +611,8 @@ async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
             let tf = Timeframe::parse(&timeframe)?;
             let vaults = state.vaults.clone();
             let inds = state.indicators.clone();
+            // Evaluate indicators over the full IS series so warm-up state (EMA/RSI/ATR) is exact,
+            // then return only the requested `tail` (`1..=500`) points per output series.
             let mut outputs = tokio::task::spawn_blocking(move || {
                 let bar_res = vaults.load_bars(&vault_id, &symbol, tf, None, None, None)?;
                 inds.compute_many(&bar_res.bars, &instances)
@@ -600,6 +653,7 @@ async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
         }
         "run_falsification" => {
             let req: FalsificationRunRequest = serde_json::from_value(args)?;
+            // Atomically reserve 1 hypothesis trial slot BEFORE running the strategy (anti-TOCTOU).
             let reserved = state
                 .db
                 .reserve_hypothesis_trial(req.hypothesis_id.as_deref())?;
@@ -676,6 +730,8 @@ async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
         }
         "submit_external_experiment" => {
             let req: ExternalExperimentRequest = serde_json::from_value(args)?;
+            // Pre-reserve hypothesis budget slot before evaluating raw external position weights;
+            // recorded as `external_unverified` because ad-hoc weights skip the 2-probe CLI Canary.
             let reserved = state
                 .db
                 .reserve_hypothesis_trial(req.hypothesis_id.as_deref())?;
@@ -797,6 +853,8 @@ async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
             let vaults = state.vaults.clone();
             let v_clone = vault_id.clone();
             let s_clone = symbol.clone();
+            // Resolve the note's `(time, price)` anchor strictly against IS-blinded candles:
+            // match nearest bar to `time`, first bar `>= date`, or latest IS bar as fallback.
             let (anchor_time, anchor_price, matched_date) =
                 tokio::task::spawn_blocking(move || -> Result<(i64, f64, String)> {
                     let bar_res = vaults.load_bars(&v_clone, &s_clone, tf, None, None, None)?;
@@ -924,7 +982,11 @@ async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
     }
 }
 
-/// Run Pyrite MCP server over stdin/stdout (line-delimited JSON-RPC 2.0).
+/// Run Pyrite MCP server over `stdin`/`stdout` (newline-delimited JSON-RPC 2.0).
+///
+/// Reads one JSON-RPC frame per non-empty line from `stdin`, dispatches it through
+/// `handle_mcp_request` (emitting `-32700` on malformed JSON), and flushes serialized responses
+/// immediately to `stdout`. Notifications produce no output line.
 pub async fn run_mcp_stdio(state: AppState) -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();

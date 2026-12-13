@@ -1,3 +1,41 @@
+/**
+ * Multi-pane synchronized financial chart canvas and interactive SVG vector overlay.
+ *
+ * Plain English:
+ * Renders the main In-Sample candlestick and volume chart alongside unlimited
+ * stacked sub-pane indicators (RSI, MACD, ATR, etc.), strategy trade arrows,
+ * walk-forward fold shading, external ML retrain markers, interactive vector
+ * drawings (trendlines, levels, zones, Fibonacci retracements, rulers, notes),
+ * and synchronized Equity/Drawdown and ML Confidence panes.
+ *
+ * Exact Mechanisms:
+ * 1. Cross-Pane Time-Scale Sync (`childChartsRef` + `isSyncingRef`):
+ *    Every sub-pane registers its `lightweight-charts` `IChartApi` instance in
+ *    `childChartsRef`. Whenever the user pans or zooms any pane, `syncFromSource`
+ *    broadcasts `setVisibleLogicalRange(range)` to the main chart and all sibling
+ *    sub-panes while locking `isSyncingRef` to prevent re-entrant feedback loops.
+ *
+ * 2. Pixel-Locked SVG Coordinate Overlay (`timeToX` / `priceToY` / `viewportTick`):
+ *    `lightweight-charts` draws candles onto an HTML5 `<canvas>`, so vector
+ *    drawings persisted in SQLite, green/red walk-forward test fold bands (`WF-*`),
+ *    and cyan dashed ML retrain boundaries (`ML-F*`) are rendered in an aligned
+ *    `<svg className="svg-overlay">` above the main chart. Logical `(time, price)`
+ *    anchors are projected to screen `(x, y)` pixels via `timeToX` (with binary-search
+ *    nearest-bar logical fallback when timestamps fall outside exact bar ticks)
+ *    and `priceToY`, while mouse clicks invert pixels via `pixelToPoint`. Every
+ *    pan, zoom, container resize, or bar update increments `viewportTick` to
+ *    re-project the SVG overlay in lockstep with the canvas.
+ *
+ * 3. Mount-Only Sub-Pane Lifecycle (`registerRef` / `onRangeRef` + `[]` Effect):
+ *    `IndicatorSubPane`, `EquityDrawdownPane`, and `MlConfidencePane` receive
+ *    inline `registerChart` and `onRangeChange` closures from `ChartCanvas`.
+ *    Because `viewportTick` re-renders `ChartCanvas` on every frame of a pan/zoom
+ *    gesture, putting those callbacks in a sub-pane's `createChart` `useEffect`
+ *    dependency array would destroy and recreate every sub-pane `IChartApi` mid-drag.
+ *    Storing `registerChart` and `onRangeChange` in mutable `useRef`s updated each
+ *    render allows the chart-creation `useEffect` to use an empty `[]` mount-only
+ *    dependency array—keeping sub-panes alive and smooth across pan and zoom.
+ */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ColorType,
@@ -21,29 +59,58 @@ import type {
   WalkForwardFold,
 } from "../types";
 
+/**
+ * Props passed from `App` to `ChartCanvas`.
+ */
 interface ChartCanvasProps {
+  /** Active blinded vault identifier used to tag newly created drawings. */
   vaultId: string;
+  /** Active ticker symbol displayed in the chart header and saved on drawings. */
   symbol: string;
+  /** Active Polars resampling interval (`"5m"` .. `"1mo"`). */
   timeframe: string;
+  /** Chronological In-Sample OHLCV bars (or causal WebSocket prefix bars during replay). */
   bars: OhlcvBar[];
+  /** Computed Rust/TA-Lib indicator outputs split internally into overlays vs. sub-panes. */
   indicators: IndicatorOutput[];
+  /** SQLite-persisted vector annotations for `(vaultId, symbol, timeframe)`. */
   drawings: DrawingRecord[];
+  /** Currently selected left-toolbar drawing tool (`"cursor"` enables chart pan/zoom). */
   activeTool: DrawingToolType;
+  /** Hex stroke/fill color applied to newly created drawings. */
   drawColor: string;
+  /** ID of the currently clicked/selected drawing (for highlight & `Delete` key removal). */
   selectedDrawingId: string | null;
+  /** Callback fired when a user clicks an existing SVG drawing in cursor mode. */
   onSelectDrawing: (id: string | null) => void;
+  /** Callback fired when a 1-click or 2-click drawing (or note) is completed. */
   onCreateDrawing: (drawing: DrawingRecord) => void;
+  /** Resets `activeTool` back to `"cursor"` after completing a drawing primitive. */
   onResetTool: () => void;
+  /** Active strategy falsification run supplying trade markers, WF bands, equity, and ML curves. */
   falsification: FalsificationResultView | null;
+  /** `true` while causal WebSocket replay is streaming bars (suppresses auto-`fitContent` jumps). */
   replayMode: boolean;
 }
 
+/** Standard Fibonacci retracement ratios projected between two anchor prices. */
 const FIB_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0];
 
+/**
+ * Casts a numeric UTC Unix epoch timestamp (in seconds) to `lightweight-charts`'
+ * branded `UTCTimestamp` type.
+ */
 function toUtcTime(sec: number): UTCTimestamp {
   return sec as UTCTimestamp;
 }
 
+/**
+ * Sorts time-indexed points ascending by `time` and removes duplicate timestamps.
+ *
+ * Mechanism:
+ * `lightweight-charts` throws a runtime assertion error if `series.setData(...)`
+ * receives unsorted points or two points sharing the exact same `UTCTimestamp`.
+ */
 function dedupeAndSort<T extends { time: number }>(arr: T[]): T[] {
   const sorted = [...arr].sort((a, b) => a.time - b.time);
   const out: T[] = [];
@@ -55,6 +122,9 @@ function dedupeAndSort<T extends { time: number }>(arr: T[]): T[] {
   return out;
 }
 
+/**
+ * Primary multi-pane chart stack and interactive SVG drawing overlay component.
+ */
 export const ChartCanvas: React.FC<ChartCanvasProps> = ({
   vaultId,
   symbol,
@@ -71,17 +141,24 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
   falsification,
   replayMode,
 }) => {
+  // Imperative handles to the main lightweight-charts instance and its core series
   const mainContainerRef = useRef<HTMLDivElement | null>(null);
   const mainChartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const overlaySeriesRef = useRef<ISeriesApi<"Line">[]>([]);
+  // Registry of mounted sub-pane IChartApi instances keyed by indicator instance_id or "__equity__" / "__ml_conf__"
   const childChartsRef = useRef<Map<string, IChartApi>>(new Map());
+  // Re-entrancy guard preventing infinite logical-range sync ping-pong across panes
   const isSyncingRef = useRef(false);
 
+  // Monotonic counter incremented on pan/zoom/resize/data load to re-project SVG coordinates
   const [viewportTick, setViewportTick] = useState(0);
+  // First anchor point for 2-click drawing tools (trendline, rect, fib, ruler)
   const [draftPoint, setDraftPoint] = useState<DrawingPoint | null>(null);
+  // Live cursor point tracked while previewing an in-progress 2-click draft drawing
   const [hoverPoint, setHoverPoint] = useState<DrawingPoint | null>(null);
+  // Floating text-input popover state when placing a 1-click "note" annotation
   const [pendingNote, setPendingNote] = useState<{
     point: DrawingPoint;
     x: number;
@@ -89,9 +166,11 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
     text: string;
   } | null>(null);
 
+  // Latest bars array stored in a ref so memoized coordinate helpers (`[]` deps) always read current timestamps
   const barsRef = useRef<OhlcvBar[]>(bars);
   barsRef.current = bars;
 
+  // Partition computed Rust indicators into main-chart price overlays vs. dedicated bottom sub-panes
   const priceOverlays = useMemo(
     () => indicators.filter((i) => i.placement === "price_overlay"),
     [indicators],
@@ -101,6 +180,11 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
     [indicators],
   );
 
+  /**
+   * Synchronizes the visible horizontal logical bar range across the main chart
+   * and every registered sub-pane, then bumps `viewportTick` so the SVG overlay
+   * re-projects drawings, walk-forward bands, and ML retrain lines.
+   */
   const syncFromSource = useCallback(
     (sourceKey: string, range: LogicalRange | null) => {
       if (!range || isSyncingRef.current) return;
@@ -294,6 +378,12 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
   }, [falsification, bars]);
 
   // Coordinate projection helpers for SVG drawings & walk-forward fold shading
+
+  /**
+   * Projects a UTC Unix timestamp (seconds) onto an X pixel offset within the main chart.
+   * Falls back to binary-searching `barsRef.current` for the nearest bar's logical index
+   * when `timeToCoordinate` returns `null` (e.g. fold boundary timestamps between bars).
+   */
   const timeToX = useCallback((sec: number): number | null => {
     const ch = mainChartRef.current;
     const bArr = barsRef.current;
@@ -313,6 +403,9 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
     return fallback !== null && Number.isFinite(fallback) ? fallback : null;
   }, []);
 
+  /**
+   * Projects a price level onto a Y pixel offset along the main candlestick price scale.
+   */
   const priceToY = useCallback((price: number): number | null => {
     const cs = candleSeriesRef.current;
     if (!cs) return null;
@@ -320,6 +413,11 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
     return y !== null && Number.isFinite(y) ? y : null;
   }, []);
 
+  /**
+   * Inverts a mouse `(x, y)` pixel click inside the SVG overlay into a logical
+   * `(time, price)` `DrawingPoint`, snapping to the nearest bar timestamp via
+   * `coordinateToLogical` if clicked in empty margin space.
+   */
   const pixelToPoint = useCallback((x: number, y: number): DrawingPoint | null => {
     const ch = mainChartRef.current;
     const cs = candleSeriesRef.current;
@@ -341,6 +439,13 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
     return null;
   }, []);
 
+  /**
+   * Handles clicks on the SVG drawing overlay when a non-cursor tool is active:
+   * - `"hline"`: commits immediately on 1 click.
+   * - `"note"`: opens the inline `pendingNote` input popover at the clicked coordinate.
+   * - `"trendline" | "rect" | "fib" | "ruler"`: records `draftPoint` on click 1 and
+   *   commits the 2-point `DrawingRecord` on click 2.
+   */
   const handleOverlayClick = (e: React.MouseEvent<SVGSVGElement>) => {
     if (activeTool === "cursor") return;
     const rect = e.currentTarget.getBoundingClientRect();
@@ -387,6 +492,10 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
     }
   };
 
+  /**
+   * Updates `hoverPoint` as the cursor moves so 2-click tools render a live
+   * rubber-band SVG preview before the second anchor click.
+   */
   const handleOverlayMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
     if (!draftPoint || activeTool === "cursor") return;
     const rect = e.currentTarget.getBoundingClientRect();
@@ -394,12 +503,16 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
     if (pt) setHoverPoint(pt);
   };
 
+  // Discard any half-finished draft geometry or note popover if tool or chart scope changes
   useEffect(() => {
     setDraftPoint(null);
     setHoverPoint(null);
     setPendingNote(null);
   }, [activeTool, vaultId, symbol, timeframe]);
 
+  /**
+   * Finalizes the floating `pendingNote` input into a persisted `"note"` `DrawingRecord`.
+   */
   const commitNote = () => {
     if (!pendingNote) return;
     const trimmed = pendingNote.text.trim();
@@ -418,6 +531,9 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
     onResetTool();
   };
 
+  /**
+   * Counts elapsed historical bars between two anchor timestamps for the `"ruler"` tool badge.
+   */
   const countBarsBetween = (t1: number, t2: number): number => {
     const lo = Math.min(t1, t2);
     const hi = Math.max(t1, t2);
@@ -428,6 +544,11 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
     return Math.max(0, cnt - 1);
   };
 
+  /**
+   * Projects a persisted or draft `DrawingRecord` from `(time, price)` space into
+   * SVG elements (`<line>`, `<rect>`, `<circle>`, `<text>`) aligned over the candles.
+   * When `activeTool === "cursor"`, persisted drawings capture pointer clicks for selection.
+   */
   const renderDrawing = (d: DrawingRecord, isDraft = false) => {
     const color = d.style.color || "#f59e0b";
     const isSel = !isDraft && selectedDrawingId === d.id;
@@ -660,7 +781,8 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
     return null;
   };
 
-  // Walk-forward fold shading rectangles on main chart
+  // Walk-forward fold shading rectangles on main chart.
+  // `void viewportTick` binds memo invalidation to pan/zoom/resize events so X coordinates stay synced.
   const foldBands = useMemo(() => {
     void viewportTick;
     if (!falsification || falsification.walk_forward_folds.length === 0) return [];
@@ -678,6 +800,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
       .filter((x): x is { fold: WalkForwardFold; x: number; width: number } => x !== null);
   }, [falsification, timeToX, viewportTick]);
 
+  // Ephemeral 2-point preview record rendered while waiting for the user's second click
   const draftDrawing: DrawingRecord | null =
     draftPoint && hoverPoint && activeTool !== "cursor" && activeTool !== "hline" && activeTool !== "note"
       ? {
@@ -843,12 +966,27 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
   );
 };
 
+/**
+ * Props for an individual stacked technical indicator sub-pane (e.g. RSI, MACD, NATR).
+ */
 interface IndicatorSubPaneProps {
+  /** Computed indicator series, title, and horizontal reference guide levels. */
   output: IndicatorOutput;
+  /** Registers or unregisters this pane's `IChartApi` with `ChartCanvas.childChartsRef`. */
   registerChart: (chart: IChartApi | null) => void;
+  /** Notifies `ChartCanvas` when the user pans or zooms inside this sub-pane. */
   onRangeChange: (range: LogicalRange | null) => void;
 }
 
+/**
+ * Dedicated horizontal chart pane for a single `"sub_pane"` indicator instance.
+ *
+ * Lifecycle Mechanism:
+ * Stores `registerChart` and `onRangeChange` in mutable refs (`registerRef`,
+ * `onRangeRef`) updated on every render while initializing `createChart` inside
+ * a mount-only `useEffect(..., [])`. This prevents parent `viewportTick` re-renders
+ * during pan/zoom from tearing down and recreating the sub-pane canvas.
+ */
 const IndicatorSubPane: React.FC<IndicatorSubPaneProps> = ({
   output,
   registerChart,
@@ -857,11 +995,13 @@ const IndicatorSubPane: React.FC<IndicatorSubPaneProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRefs = useRef<(ISeriesApi<"Line"> | ISeriesApi<"Histogram">)[]>([]);
+  // Keep latest parent callbacks in refs so the mount-only `[]` effect never goes stale or re-runs on pan/zoom
   const registerRef = useRef(registerChart);
   registerRef.current = registerChart;
   const onRangeRef = useRef(onRangeChange);
   onRangeRef.current = onRangeChange;
 
+  // Mount-only (`[]`) chart creation: preserves sub-pane canvas across pan/zoom re-renders
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -964,12 +1104,27 @@ const IndicatorSubPane: React.FC<IndicatorSubPaneProps> = ({
   );
 };
 
+/**
+ * Shared props for falsification diagnostic sub-panes (`EquityDrawdownPane` and `MlConfidencePane`).
+ */
 interface EquityDrawdownPaneProps {
+  /** Active normalized falsification result supplying equity, drawdown, and ML confidence series. */
   result: FalsificationResultView;
+  /** Registers or unregisters this pane's `IChartApi` with `ChartCanvas.childChartsRef`. */
   registerChart: (chart: IChartApi | null) => void;
+  /** Notifies `ChartCanvas` when the user pans or zooms inside this sub-pane. */
   onRangeChange: (range: LogicalRange | null) => void;
 }
 
+/**
+ * Dual-scale sub-pane plotting cumulative strategy equity (gold line, right axis)
+ * against underwater drawdown percentage (red shaded area, left axis).
+ *
+ * Lifecycle Mechanism:
+ * Uses the same `registerRef` / `onRangeRef` + mount-only `useEffect(..., [])`
+ * pattern as `IndicatorSubPane` so synchronized pan/zoom gestures never destroy
+ * or flicker the equity chart instance.
+ */
 const EquityDrawdownPane: React.FC<EquityDrawdownPaneProps> = ({
   result,
   registerChart,
@@ -979,11 +1134,13 @@ const EquityDrawdownPane: React.FC<EquityDrawdownPaneProps> = ({
   const chartRef = useRef<IChartApi | null>(null);
   const eqSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const ddSeriesRef = useRef<ISeriesApi<"Area"> | null>(null);
+  // Store parent sync callbacks in refs so `createChart` runs strictly once on mount (`[]`)
   const registerRef = useRef(registerChart);
   registerRef.current = registerChart;
   const onRangeRef = useRef(onRangeChange);
   onRangeRef.current = onRangeChange;
 
+  // Mount-only (`[]`) chart creation for dual-axis Equity + Drawdown curves
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -1075,6 +1232,16 @@ const EquityDrawdownPane: React.FC<EquityDrawdownPaneProps> = ({
   );
 };
 
+/**
+ * Conditional diagnostic sub-pane rendered when an external ML model run
+ * (`submit_external_experiment`) includes a bar-by-bar `ml_confidence_curve`
+ * alongside a dotted `0.5` neutral probability threshold line.
+ *
+ * Lifecycle Mechanism:
+ * Captures `registerChart` and `onRangeChange` in mutable `useRef`s paired with
+ * a mount-only `useEffect(..., [])` so pan/zoom synchronization never destroys
+ * the chart instance.
+ */
 const MlConfidencePane: React.FC<EquityDrawdownPaneProps> = ({
   result,
   registerChart,
@@ -1083,11 +1250,13 @@ const MlConfidencePane: React.FC<EquityDrawdownPaneProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const lineRef = useRef<ISeriesApi<"Line"> | null>(null);
+  // Store parent sync callbacks in refs so `createChart` runs strictly once on mount (`[]`)
   const registerRef = useRef(registerChart);
   registerRef.current = registerChart;
   const onRangeRef = useRef(onRangeChange);
   onRangeRef.current = onRangeChange;
 
+  // Mount-only (`[]`) chart creation for ML model probability / confidence curve
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;

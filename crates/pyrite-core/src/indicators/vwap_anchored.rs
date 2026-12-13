@@ -1,3 +1,19 @@
+//! Causal Anchored Volume-Weighted Average Price (`AVWAP`) with volume-weighted standard deviation bands.
+//!
+//! # Plain-English Role
+//! `vwap_anchored` tracks the average price paid per unit of volume starting from a user-chosen anchor
+//! date (such as a macro regime shift or cycle low) or a fixed bar offset from the start of the series,
+//! optionally framing it with `+/- band_mult * sigma` dispersion envelopes on the price chart.
+//!
+//! # Exact Mechanism
+//! 1. Resolves `anchor_idx` as the first bar with `time >= parse_date_to_ms_start(anchor_date) / 1000`,
+//!    or `anchor_offset_bars` when `anchor_date` is blank. All bars `< anchor_idx` emit `None`.
+//! 2. From `anchor_idx` onward, accumulates typical price `TP = (high + low + close) / 3` weighted by
+//!    bar volume (falling back to unit weight `1.0` on zero-volume spot FX / index datasets so AVWAP
+//!    degrades gracefully to anchored TWAP rather than dividing by zero).
+//! 3. Computes `vwap = sum(TP * V) / sum(V)` and single-pass volume-weighted variance
+//!    `max(0, sum(TP^2 * V) / sum(V) - vwap^2)` in `O(n)` causal time.
+
 use super::{
     param_f64, param_i64, param_str, Indicator, IndicatorOutput, IndicatorPlacement, IndicatorPoint,
     IndicatorSeries, ParamSchema, ParamType, SeriesStyle,
@@ -6,6 +22,7 @@ use crate::vault::{parse_date_to_ms_start, OhlcvBar};
 use anyhow::Result;
 use serde_json::{json, Value};
 
+/// Price-overlay indicator computing causal Anchored VWAP and optional volume-weighted stdev bands.
 pub struct AnchoredVwapIndicator;
 
 impl Indicator for AnchoredVwapIndicator {
@@ -78,6 +95,7 @@ impl Indicator for AnchoredVwapIndicator {
             None
         };
 
+        // Locate the anchor bar causally; if `anchor_date` lies beyond the loaded IS window, `anchor_idx == bars.len()` emits all `None`.
         let anchor_idx = if let Some(asec) = anchor_sec {
             bars.iter()
                 .position(|b| b.time >= asec)
@@ -115,6 +133,7 @@ impl Indicator for AnchoredVwapIndicator {
             }
 
             let tp = (b.high + b.low + b.close) / 3.0;
+            // Use equal unit weights (`1.0`) when volume is zero/missing (e.g. G10 spot FX vaults).
             let vol = if b.volume.is_finite() && b.volume > 0.0 {
                 b.volume
             } else {
@@ -125,6 +144,7 @@ impl Indicator for AnchoredVwapIndicator {
             cum_v += vol;
 
             let vwap = cum_pv / cum_v;
+            // Clamp `E[TP^2] - E[TP]^2` at `>= 0.0` to guard against tiny negative f64 rounding on flat bars.
             let var = ((cum_p2v / cum_v) - vwap * vwap).max(0.0);
             let sd = var.sqrt();
 

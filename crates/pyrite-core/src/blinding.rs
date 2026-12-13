@@ -121,6 +121,7 @@ pub fn validate_tier_access(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn enforce_is_ceiling_lazy(
     lf: LazyFrame,
     time_col_ms: &str,

@@ -2,8 +2,14 @@ use chrono::NaiveDate;
 use polars::prelude::*;
 use pyrite_core::artifacts::{list_artifacts, load_artifact};
 use pyrite_core::blinding::{count_oos_audit_entries, OosOverride, VaultTier};
-use pyrite_core::config::PyriteConfig;
-use pyrite_core::falsification::runner::{run_falsification_suite, FalsificationRunRequest};
+use pyrite_core::config::{is_loopback_bind_addr, PyriteConfig};
+use pyrite_core::export::{export_is_features, verify_export_manifest, FeatureExportRequest};
+use pyrite_core::falsification::canary::{compare_prefix_weights, load_weights_parquet};
+use pyrite_core::falsification::dsl::{preset_dsl_specs, DslCompiledStrategy};
+use pyrite_core::falsification::runner::{
+    evaluate_external_experiment, run_falsification_suite, run_falsification_with_strategy,
+    ExternalExperimentRequest, ExternalSignalPoint, FalsificationRunRequest,
+};
 use pyrite_core::falsification::stats::{
     cscv_pbo, deflated_sharpe_ratio, expected_max_sharpe, norm_cdf, norm_ppf,
 };
@@ -15,9 +21,9 @@ use std::fs::File;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
-fn real_config() -> PyriteConfig {
+fn real_config() -> (TempDir, PyriteConfig) {
     let tmp = TempDir::new().unwrap();
-    let root = tmp.keep();
+    let root = tmp.path().to_path_buf();
     let bab_root = std::env::var("PYRITE_BAB_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -27,7 +33,8 @@ fn real_config() -> PyriteConfig {
     let vault_root = std::env::var("PYRITE_VAULT_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/mnt/storage/mystuf/oos_vault/build-A-bot"));
-    PyriteConfig::for_testing(root, bab_root, vault_root)
+    let cfg = PyriteConfig::for_testing(root, bab_root, vault_root);
+    (tmp, cfg)
 }
 
 #[test]
@@ -234,7 +241,7 @@ fn test_synthetic_vault_is_blinding_and_oos_audit_log() {
 
 #[test]
 fn test_real_vaults_loading_and_polars_resampling() {
-    let cfg = real_config();
+    let (_tmp, cfg) = real_config();
     let engine = VaultEngine::discover(&cfg).unwrap();
     let vaults = engine.list_vaults();
     assert!(
@@ -307,7 +314,7 @@ fn test_real_vaults_loading_and_polars_resampling() {
 
 #[test]
 fn test_five_indicators_stack_and_prefix_causality() {
-    let cfg = real_config();
+    let (_tmp, cfg) = real_config();
     let engine = VaultEngine::discover(&cfg).unwrap();
     let spy = engine
         .load_bars(
@@ -321,7 +328,11 @@ fn test_five_indicators_stack_and_prefix_causality() {
         .unwrap();
 
     let reg = IndicatorRegistry::with_defaults();
-    assert_eq!(reg.catalog().len(), 5);
+    assert!(
+        reg.catalog().len() >= 165,
+        "Expected 5 core + 4 lab + 158 TA-Lib indicators, got {}",
+        reg.catalog().len()
+    );
 
     // Stack 6 instances (all 5 indicators + a 2nd RSI instance)
     let stack = vec![
@@ -388,7 +399,7 @@ fn test_five_indicators_stack_and_prefix_causality() {
 
 #[test]
 fn test_reference_strategies_match_build_a_bot_trial_ledger() {
-    let cfg = real_config();
+    let (_tmp, cfg) = real_config();
     let engine = VaultEngine::discover(&cfg).unwrap();
     let strat_reg = StrategyRegistry::with_defaults();
 
@@ -406,6 +417,7 @@ fn test_reference_strategies_match_build_a_bot_trial_ledger() {
             slippage_bps: None,
             commission_bps: None,
             n_folds: Some(4),
+            hypothesis_id: None,
         },
     )
     .unwrap();
@@ -449,6 +461,7 @@ fn test_reference_strategies_match_build_a_bot_trial_ledger() {
             slippage_bps: None,
             commission_bps: None,
             n_folds: Some(4),
+            hypothesis_id: None,
         },
     )
     .unwrap();
@@ -476,4 +489,520 @@ fn test_reference_strategies_match_build_a_bot_trial_ledger() {
     let loaded = load_artifact(&cfg, &engine, "ledger:118").unwrap();
     assert_eq!(loaded.vault_id, "multi_asset_etf_daily_20y_v1");
     assert!(!loaded.equity_curve.is_empty());
+}
+
+#[test]
+fn test_all_talib_and_bab_indicators_and_concrete_strategies() {
+    let (_tmp, cfg) = real_config();
+    let engine = VaultEngine::discover(&cfg).unwrap();
+    let spy = engine
+        .load_bars(
+            "multi_asset_etf_daily_20y_v1",
+            "SPY",
+            Timeframe::D1,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // 1. Verify all 167 indicators compute cleanly and satisfy strict prefix causality
+    let reg = IndicatorRegistry::with_defaults();
+    let catalog = reg.catalog();
+    assert_eq!(
+        catalog.len(),
+        167,
+        "Expected 5 core + 4 bab_features + 158 TA-Lib = 167 indicators, got {}",
+        catalog.len()
+    );
+
+    let full_slice = &spy.bars[..400];
+    let prefix_cut = 250usize;
+    let prefix_slice = &spy.bars[..prefix_cut];
+
+    for entry in &catalog {
+        let req = IndicatorInstanceRequest {
+            instance_id: format!("chk_{}", entry.id),
+            indicator_id: entry.id.clone(),
+            params: json!({}),
+        };
+        let full = reg
+            .compute_instance(full_slice, &req)
+            .unwrap_or_else(|e| panic!("Indicator '{}' failed on 400 bars: {}", entry.id, e));
+        let pref = reg
+            .compute_instance(prefix_slice, &req)
+            .unwrap_or_else(|e| panic!("Indicator '{}' failed on 250 bars: {}", entry.id, e));
+
+        assert_eq!(full.series.len(), pref.series.len());
+        assert!(!full.series.is_empty(), "Indicator '{}' produced 0 series", entry.id);
+
+        for (fs, ps) in full.series.iter().zip(pref.series.iter()) {
+            assert_eq!(fs.points.len(), full_slice.len());
+            assert_eq!(ps.points.len(), prefix_slice.len());
+            for k in 0..prefix_cut {
+                match (fs.points[k].value, ps.points[k].value) {
+                    (Some(a), Some(b)) => {
+                        assert!(
+                            (a - b).abs() < 1e-10,
+                            "Causality mismatch in {} ({}) at bar {k}: full={a} prefix={b}",
+                            entry.id,
+                            fs.label
+                        );
+                    }
+                    (None, None) => {}
+                    (a, b) => panic!(
+                        "Causality mask mismatch in {} ({}) at bar {k}: full={a:?} prefix={b:?}",
+                        entry.id, fs.label
+                    ),
+                }
+            }
+        }
+    }
+
+    // 2. Verify all 8 registered strategies (especially the 5 concrete build-A-bot strategies)
+    let strat_reg = StrategyRegistry::with_defaults();
+    assert_eq!(strat_reg.catalog().len(), 8);
+
+    for strat_id in [
+        "sma_crossover",
+        "bollinger_breakout",
+        "rsi_mean_reversion",
+        "macd_ema_momentum",
+        "natr_ppo_regime_router",
+    ] {
+        let res = run_falsification_suite(
+            &engine,
+            &strat_reg,
+            &cfg.vault_root,
+            &FalsificationRunRequest {
+                vault_id: "multi_asset_etf_daily_20y_v1".to_string(),
+                symbol: "SPY".to_string(),
+                timeframe: "1d".to_string(),
+                strategy_id: strat_id.to_string(),
+                params: json!({}),
+                slippage_bps: None,
+                commission_bps: None,
+                n_folds: Some(4),
+                hypothesis_id: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("Strategy '{}' failed falsification suite: {}", strat_id, e));
+
+        assert!(
+            res.scorecard.causality_prefix_max_diff <= 1e-12,
+            "Strategy '{}' failed prefix causality check: diff={}",
+            strat_id,
+            res.scorecard.causality_prefix_max_diff
+        );
+        assert!(
+            !res.equity_curve.is_empty(),
+            "Strategy '{}' produced empty equity curve",
+            strat_id
+        );
+        assert!(
+            res.scorecard.trade_count > 0,
+            "Strategy '{}' produced 0 trades on 13-year SPY IS history",
+            strat_id
+        );
+    }
+}
+
+#[test]
+fn test_dsl_strategy_presets_causality_and_drawdown_events() {
+    let (_tmp, cfg) = real_config();
+    let engine = VaultEngine::discover(&cfg).unwrap();
+    let ind_reg = std::sync::Arc::new(IndicatorRegistry::with_defaults());
+
+    for preset in preset_dsl_specs() {
+        let compiled = DslCompiledStrategy::new(preset.clone(), ind_reg.clone())
+            .unwrap_or_else(|e| panic!("Preset '{}' failed validation: {}", preset.id, e));
+        let req = FalsificationRunRequest {
+            vault_id: "multi_asset_etf_daily_20y_v1".to_string(),
+            symbol: "SPY".to_string(),
+            timeframe: "1d".to_string(),
+            strategy_id: preset.id.clone(),
+            params: json!({}),
+            slippage_bps: Some(3.0),
+            commission_bps: Some(1.0),
+            n_folds: Some(4),
+            hypothesis_id: None,
+        };
+        let res = run_falsification_with_strategy(&engine, &compiled, &cfg.vault_root, &req)
+            .unwrap_or_else(|e| panic!("Preset '{}' execution failed: {}", preset.id, e));
+
+        assert!(
+            res.scorecard.causality_prefix_max_diff <= 1e-12,
+            "DSL preset '{}' failed causality: {}",
+            preset.id,
+            res.scorecard.causality_prefix_max_diff
+        );
+        assert!(
+            res.scorecard.trade_count > 0,
+            "DSL preset '{}' produced 0 trades",
+            preset.id
+        );
+        assert!(
+            !res.drawdown_events.is_empty(),
+            "DSL preset '{}' should report severe drawdown events",
+            preset.id
+        );
+        for pair in res.drawdown_events.windows(2) {
+            assert!(pair[0].drawdown_pct >= pair[1].drawdown_pct);
+        }
+    }
+}
+
+#[test]
+fn test_external_experiment_is_blinding_and_evaluation() {
+    let (_tmp, cfg) = real_config();
+    let engine = VaultEngine::discover(&cfg).unwrap();
+    let spy = engine
+        .load_bars(
+            "multi_asset_etf_daily_20y_v1",
+            "SPY",
+            Timeframe::D1,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Intentionally include post-IS timestamps (2025) alongside IS signals
+    let mut signals: Vec<ExternalSignalPoint> = spy
+        .bars
+        .iter()
+        .enumerate()
+        .step_by(20)
+        .map(|(i, b)| ExternalSignalPoint {
+            time: b.time,
+            weight: if (i / 20) % 2 == 0 { 1.0 } else { 0.0 },
+            fold_id: Some((i / 400) as i32),
+            raw_prob: Some(if (i / 20) % 2 == 0 { 0.62 } else { 0.44 }),
+            confidence: Some(0.24),
+            top_drivers: Vec::new(),
+        })
+        .collect();
+    signals.push(ExternalSignalPoint {
+        time: 1_750_000_000, // 2025 — strictly beyond IS cutoff!
+        weight: 1.0,
+        fold_id: None,
+        raw_prob: None,
+        confidence: None,
+        top_drivers: Vec::new(),
+    });
+
+    let req = ExternalExperimentRequest {
+        title: "Test External ML Model".to_string(),
+        vault_id: "multi_asset_etf_daily_20y_v1".to_string(),
+        symbol: "SPY".to_string(),
+        timeframe: "1d".to_string(),
+        signals,
+        weights_parquet_path: None,
+        hypothesis_id: None,
+        slippage_bps: 3.0,
+        commission_bps: 1.0,
+        allow_short: false,
+        n_folds: 4,
+        notes: "Unit test external model submission".to_string(),
+    };
+
+    let res = evaluate_external_experiment(&engine, &cfg.vault_root, &req).unwrap();
+    assert_eq!(res.is_cutoff, "2020-07-14");
+    assert!(!res.equity_curve.is_empty());
+    assert!(
+        res.equity_curve
+            .iter()
+            .all(|pt| pt.time <= spy.is_cutoff_sec),
+        "External experiment leaked past IS cutoff!"
+    );
+    assert!(!res.drawdown_events.is_empty());
+    // Unverified direct push without CLI canary must NOT pass causality gate (ADR-003)
+    assert_eq!(
+        res.canary_audit.as_ref().unwrap().status,
+        "UNVERIFIED_NO_RUNNER"
+    );
+    assert!(!res.ml_fold_boundaries.is_empty());
+    assert!(!res.ml_confidence_curve.is_empty());
+}
+
+#[test]
+fn test_phase2a_feature_export_is_clamping_and_parquet_roundtrip() {
+    let (_tmp, cfg) = real_config();
+    let engine = VaultEngine::discover(&cfg).unwrap();
+    let ind_reg = IndicatorRegistry::with_defaults();
+
+    // 1. Requesting cutoff beyond IS (2025-12-31) MUST hard-clamp to 2020-07-14
+    let m_clamped = export_is_features(
+        &engine,
+        &ind_reg,
+        &cfg.exports_dir,
+        &FeatureExportRequest {
+            vault_id: "multi_asset_etf_daily_20y_v1".to_string(),
+            symbol: "SPY".to_string(),
+            timeframe: "1d".to_string(),
+            cutoff_date: Some("2025-12-31".to_string()),
+            cutoff_sec: None,
+            indicators: vec![
+                IndicatorInstanceRequest {
+                    instance_id: "rsi14".to_string(),
+                    indicator_id: "rsi".to_string(),
+                    params: json!({ "period": 14 }),
+                },
+                IndicatorInstanceRequest {
+                    instance_id: "vts".to_string(),
+                    indicator_id: "bab_vol_term_structure".to_string(),
+                    params: json!({}),
+                },
+            ],
+            export_id_prefix: Some("test_clamped".to_string()),
+        },
+    )
+    .unwrap();
+    assert_eq!(m_clamped.vault_is_cutoff, "2020-07-14");
+    assert_eq!(m_clamped.effective_cutoff, "2020-07-14");
+    assert!(m_clamped.truncated_at_is_ceiling);
+    assert_eq!(m_clamped.row_count, 3339);
+    assert_eq!(m_clamped.sha256.len(), 64);
+    assert!(std::path::Path::new(&m_clamped.parquet_path).is_file());
+    verify_export_manifest(&m_clamped).unwrap();
+    assert!(m_clamped.columns.iter().any(|c| c.contains("feat__rsi14__")));
+    assert!(m_clamped.columns.iter().any(|c| c.contains("feat__vts__")));
+
+    // 2. Requesting historical cutoff (2015-01-01) stops strictly <= 2015-01-01 23:59:59 UTC
+    let m_trunc = export_is_features(
+        &engine,
+        &ind_reg,
+        &cfg.exports_dir,
+        &FeatureExportRequest {
+            vault_id: "multi_asset_etf_daily_20y_v1".to_string(),
+            symbol: "SPY".to_string(),
+            timeframe: "1d".to_string(),
+            cutoff_date: Some("2015-01-01".to_string()),
+            cutoff_sec: None,
+            indicators: vec![IndicatorInstanceRequest {
+                instance_id: "rsi14".to_string(),
+                indicator_id: "rsi".to_string(),
+                params: json!({ "period": 14 }),
+            }],
+            export_id_prefix: Some("test_trunc".to_string()),
+        },
+    )
+    .unwrap();
+    assert!(!m_trunc.truncated_at_is_ceiling);
+    // 2015-01-01 23:59:59 UTC == 1_420_156_799 epoch seconds (strict numeric check, N4)
+    assert!(
+        m_trunc.effective_cutoff_sec <= 1_420_156_799,
+        "Expected effective_cutoff_sec <= 2015-01-01 end-of-day, got {}",
+        m_trunc.effective_cutoff_sec
+    );
+    assert!(m_trunc.row_count < m_clamped.row_count);
+    verify_export_manifest(&m_trunc).unwrap();
+
+    // 3. Test weights Parquet loader + prefix comparison (clean vs drifted)
+    let w_path = cfg.exports_dir.join("test_weights.parquet");
+    let mut w_df = DataFrame::new_infer_height(vec![
+        Column::new("time".into(), vec![100i64, 200, 300, 400]),
+        Column::new("weight".into(), vec![0.0f64, 0.5, 1.0, 0.8]),
+        Column::new("fold_id".into(), vec![0i32, 0, 1, 1]),
+        Column::new("raw_prob".into(), vec![0.45f64, 0.58, 0.65, 0.61]),
+        Column::new("confidence".into(), vec![0.10f64, 0.16, 0.30, 0.22]),
+        Column::new(
+            "top_drivers_json".into(),
+            vec![
+                "[]",
+                r#"[{"f":"rsi_14","v":0.12}]"#,
+                r#"[{"f":"natr_14","v":-0.25}]"#,
+                "[]",
+            ],
+        ),
+    ])
+    .unwrap();
+    let mut wf = File::create(&w_path).unwrap();
+    ParquetWriter::new(&mut wf).finish(&mut w_df).unwrap();
+
+    let loaded = load_weights_parquet(&w_path).unwrap();
+    assert_eq!(loaded.len(), 4);
+    assert_eq!(loaded[2].fold_id, Some(1));
+    assert_eq!(loaded[2].top_drivers[0].feature, "natr_14");
+
+    let (diff_clean, cnt) = compare_prefix_weights(&loaded, &loaded[..3], 300).unwrap();
+    assert_eq!(cnt, 3);
+    assert!(diff_clean <= 1e-12);
+
+    let mut drifted = loaded[..3].to_vec();
+    drifted[1].weight = 0.75; // +0.25 lookahead drift!
+    let (diff_leak, _) = compare_prefix_weights(&loaded, &drifted, 300).unwrap();
+    assert!((diff_leak - 0.25).abs() < 1e-12);
+}
+
+#[test]
+fn test_adversarial_b2_w7_all_13_vaults_cutoff_and_manifest_tamper() {
+    assert!(is_loopback_bind_addr("127.0.0.1:8788"));
+    assert!(is_loopback_bind_addr("localhost:8788"));
+    assert!(is_loopback_bind_addr("[::1]:8788"));
+    assert!(!is_loopback_bind_addr("0.0.0.0:8788"));
+    assert!(!is_loopback_bind_addr("192.168.1.15:8788"));
+
+    let (_tmp, cfg) = real_config();
+    let engine = VaultEngine::discover(&cfg).unwrap();
+    let ind_reg = IndicatorRegistry::with_defaults();
+    let vaults = engine.list_vaults();
+    assert!(
+        vaults.len() >= 13,
+        "Expected all 13 real vaults (including intraday_equities_5m), got {}",
+        vaults.len()
+    );
+    assert!(
+        vaults
+            .iter()
+            .any(|v| v.dataset_id == "intraday_equities_5m"),
+        "intraday_equities_5m vault must be covered by cutoff round-trip test"
+    );
+
+    // 1. Verify 60% IS cutoff round-trip (both string `date_str` and exact `cutoff_sec`) across ALL 13 vaults!
+    for v in &vaults {
+        let sym = &v.symbols[0];
+        let tf = if v.dataset_id.contains("5m") {
+            Timeframe::M5
+        } else {
+            Timeframe::D1
+        };
+        let full = engine
+            .load_bars(&v.dataset_id, sym, tf, None, None, None)
+            .unwrap_or_else(|e| panic!("Failed loading full IS for {}: {e}", v.dataset_id));
+        assert!(
+            full.bars.len() > 20,
+            "Expected >20 bars in {}, got {}",
+            v.dataset_id,
+            full.bars.len()
+        );
+        let idx_60 = (full.bars.len() * 60) / 100;
+        let probe_bar = &full.bars[idx_60];
+
+        // String `date_str` round-trip (specifically exercises "YYYY-MM-DD HH:MM" on intraday_equities_5m!)
+        let m_str = export_is_features(
+            &engine,
+            &ind_reg,
+            &cfg.exports_dir,
+            &FeatureExportRequest {
+                vault_id: v.dataset_id.clone(),
+                symbol: sym.clone(),
+                timeframe: tf.as_str().to_string(),
+                cutoff_date: Some(probe_bar.date_str.clone()),
+                cutoff_sec: None,
+                indicators: Vec::new(),
+                export_id_prefix: Some(format!("adv_str_{}", v.dataset_id)),
+            },
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "String cutoff export failed on {} (cutoff='{}'): {e}",
+                v.dataset_id, probe_bar.date_str
+            )
+        });
+        assert!(
+            m_str.row_count < full.bars.len(),
+            "B2 regression: cutoff '{}' on {} did NOT truncate! got {} rows vs full {}",
+            probe_bar.date_str,
+            v.dataset_id,
+            m_str.row_count,
+            full.bars.len()
+        );
+        verify_export_manifest(&m_str).unwrap();
+
+        // Exact `cutoff_sec` truncation (used by Truncated-Prefix Canary probes)
+        if v.dataset_id == "intraday_equities_5m" {
+            let m_sec = export_is_features(
+                &engine,
+                &ind_reg,
+                &cfg.exports_dir,
+                &FeatureExportRequest {
+                    vault_id: v.dataset_id.clone(),
+                    symbol: sym.clone(),
+                    timeframe: tf.as_str().to_string(),
+                    cutoff_date: Some(probe_bar.date_str.clone()),
+                    cutoff_sec: Some(probe_bar.time),
+                    indicators: Vec::new(),
+                    export_id_prefix: Some("adv_sec_intraday".to_string()),
+                },
+            )
+            .unwrap();
+            assert_eq!(m_sec.row_count, idx_60 + 1);
+            assert_eq!(m_sec.effective_cutoff_sec, probe_bar.time);
+
+            let df = LazyFrame::scan_parquet(
+                PlRefPath::new(&m_sec.parquet_path),
+                ScanArgsParquet::default(),
+            )
+            .unwrap()
+            .select([col("time").max()])
+            .collect()
+            .unwrap();
+            let max_t = df.column("time").unwrap().i64().unwrap().get(0).unwrap();
+            assert_eq!(max_t, probe_bar.time);
+        }
+    }
+
+    // 2. Malformed dates MUST fail loudly instead of silently returning full-IS data (B2)
+    assert!(engine
+        .load_bars(
+            "multi_asset_etf_daily_20y_v1",
+            "SPY",
+            Timeframe::D1,
+            Some("not-a-date"),
+            None,
+            None,
+        )
+        .is_err());
+    assert!(engine
+        .load_bars(
+            "multi_asset_etf_daily_20y_v1",
+            "SPY",
+            Timeframe::D1,
+            None,
+            Some("2020/99/99"),
+            None,
+        )
+        .is_err());
+    assert!(export_is_features(
+        &engine,
+        &ind_reg,
+        &cfg.exports_dir,
+        &FeatureExportRequest {
+            vault_id: "multi_asset_etf_daily_20y_v1".to_string(),
+            symbol: "SPY".to_string(),
+            timeframe: "1d".to_string(),
+            cutoff_date: Some("garbage-cutoff".to_string()),
+            cutoff_sec: None,
+            indicators: Vec::new(),
+            export_id_prefix: Some("bad_date".to_string()),
+        },
+    )
+    .is_err());
+
+    // 3. SHA-256 manifest tamper detection MUST reject mutated Parquet bytes (W7)
+    let m_tamper = export_is_features(
+        &engine,
+        &ind_reg,
+        &cfg.exports_dir,
+        &FeatureExportRequest {
+            vault_id: "multi_asset_etf_daily_20y_v1".to_string(),
+            symbol: "SPY".to_string(),
+            timeframe: "1d".to_string(),
+            cutoff_date: Some("2018-01-01".to_string()),
+            cutoff_sec: None,
+            indicators: Vec::new(),
+            export_id_prefix: Some("tamper_check".to_string()),
+        },
+    )
+    .unwrap();
+    verify_export_manifest(&m_tamper).unwrap();
+    let mut bytes = std::fs::read(&m_tamper.parquet_path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    std::fs::write(&m_tamper.parquet_path, &bytes).unwrap();
+    assert!(
+        verify_export_manifest(&m_tamper).is_err(),
+        "Tampered Parquet must fail verify_export_manifest!"
+    );
 }

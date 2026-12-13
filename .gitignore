@@ -1,8 +1,5 @@
 /target
 /frontend/node_modules
 /frontend/dist
-/state/*.db
-/state/*.db-shm
-/state/*.db-wal
-/state/*.log
+/state/
 .DS_Store

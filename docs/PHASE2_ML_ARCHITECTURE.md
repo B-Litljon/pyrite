@@ -352,3 +352,25 @@ Each phase compiles cleanly, passes `cargo test --workspace` + `tsc --noEmit`, a
 ### Phase 2E — External Python ML Lab Starter Template (Outside Pyrite Repo)
 - **Location:** `/home/tha_magick_man/quant-research/ml-lab/` *(strictly outside `/home/tha_magick_man/quant-research/pyrite/` and outside `build-A-bot`!)*
 - **Deliverables:** Standalone `uv`-managed Python project (`pyproject.toml` with `polars`, `lightgbm`, `shap`) implementing the exact Pyrite CLI runner contract (`--input`, `--cutoff`, `--out`, `--seed`, `--mode`) with purged/embargoed expanding walk-forward training, verified end-to-end against Pyrite's Truncated-Prefix Canary on `multi_asset_etf_daily_20y_v1`.
+
+---
+
+## 6. Pre-Commit Security & Statistical Hardening (Audit Remediation)
+
+Following the Phase 2A–2E implementation and pre-commit adversarial audit (`llm_reports/2026-12-12_2342.md`), the following security, statistical, and lifecycle invariants are locked into the codebase:
+
+1. **Loopback Binding & Cross-Origin Browser Guard (`B1`):**
+   - `pyrite-server` (`crates/pyrite-server/src/main.rs`) refuses to bind non-loopback addresses (checked via `is_loopback_bind_addr` in `crates/pyrite-core/src/config.rs`) unless `--allow-remote` is explicitly passed on the CLI.
+   - `build_router` (`crates/pyrite-server/src/lib.rs`) replaces `CorsLayer::permissive()` with an explicit loopback `CorsLayer` (`http://127.0.0.1:<port>`, `http://localhost:<port>`) plus `loopback_origin_guard` middleware that rejects `Sec-Fetch-Site: cross-site` and any non-loopback `Origin` header with `403 Forbidden`, preventing browser drive-by CSRF against `/api/runners`, `/api/experiments/run-external`, and `/mcp` while preserving local CLI and HTTP MCP clients.
+2. **External Runner Sandbox & Process-Group Subprocess Isolation (`B1`, `W4`, `W5`, `W6`, `N5`):**
+   - `validate_and_normalize_runner_spec` (`crates/pyrite-server/src/db.rs`) enforces `runner_id` `^[a-zA-Z0-9_-]{1,64}$`, blocks naked shells/network/destructive binaries (`sh`, `bash`, `curl`, `nc`, `rm`, etc.) and inline eval flags (`-c`, `-e`, `--eval`, `-m`), and requires canonicalized executables, scripts, and `working_dir` paths to reside inside allowed workspace roots (`project_root`, its sibling parent workspace, or `std::env::temp_dir()`) while preserving non-dereferenced `.venv/bin/python` symlink `argv[0]` discovery.
+   - `invoke_runner_subprocess` (`crates/pyrite-server/src/runner_exec.rs`) scrubs environment variables via `cmd.env_clear()` with a minimal allowlist (`PATH`, `HOME`, `LANG`, `LC_ALL`, `TMPDIR`, `PYRITE_EXPORT_CUTOFF`, `PYRITE_SEED`), streams `stdout`/`stderr` to bounded files inside isolated `full/`, `probe_60pct/`, and `probe_80pct/` subdirectories, places the child into its own Unix process group via `libc::setpgid(0, 0)`, and kills the entire process group via `libc::killpg(pid, libc::SIGKILL)` on timeout.
+3. **Exact Intraday Canary Truncation & Manifest SHA-256 Verification (`B2`, `W7`, `N4`):**
+   - `parse_date_to_ms_start` and `parse_date_to_ms_end` (`crates/pyrite-core/src/vault.rs`) support `"%Y-%m-%d"`, intraday `"%Y-%m-%d %H:%M"`, and ISO-8601 `"%Y-%m-%dT%H:%M[:%S]"`, and `load_bars` / `export_is_features` return hard errors on any unparseable date string rather than falling back to full-IS bars.
+   - `FeatureExportRequest` (`crates/pyrite-core/src/export.rs`) supports exact epoch-second truncation via `cutoff_sec: Option<i64>` (used by Truncated-Prefix Canary probes across all daily and 5-minute intraday vaults), and `verify_export_manifest` verifies SHA-256 digest integrity on disk prior to every runner execution.
+4. **Atomic Pre-Execution Hypothesis Budget Reservation (`W2`, `W3`, `W11`, `N6`):**
+   - Hypothesis trial budgets are reserved atomically **before** strategy or subprocess execution via `reserve_hypothesis_trial` (`UPDATE hypotheses SET trials_used = trials_used + 1 ... WHERE hypothesis_id = ?2 AND status = 'OPEN' AND trials_used < trial_budget`), preventing concurrent TOCTOU budget overshoot, returning typed `BudgetError::Exhausted` mapped to HTTP `409 Conflict`, counting timed-out/crashed external runner runs toward the pre-registered cap, and propagating all SQLite writes with `?`.
+5. **Sub-Pane Lifecycle Stability, Length-Invariant Warmup, & Git Hygiene (`B3`, `W1`, `W8`, `W10`, `N7`):**
+   - `.gitignore` excludes `/state/` in full (databases, WAL/SHM files, OOS audit logs, and exported feature/weight Parquets and manifests).
+   - `IndicatorSubPane`, `EquityDrawdownPane`, and `MlConfidencePane` (`frontend/src/components/ChartCanvas.tsx`) store `registerChart` and `onRangeChange` in `useRef`s with mount-only `[]` chart creation effects so viewport pan/zoom never tears down sub-pane canvases; `frontend/src/types.ts` types `NaN`-serialized JSON fields as `number | null`.
+   - Reference external runner `ml-lab/train_walkforward_lgbm.py` enforces a fixed `warmup = max(120, args.warmup)` independent of total row count `n` so prefix truncation probes remain strictly fold-invariant across short and long vaults alike.

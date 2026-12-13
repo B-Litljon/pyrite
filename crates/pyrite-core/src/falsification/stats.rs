@@ -1,5 +1,8 @@
+#![allow(clippy::excessive_precision)]
 use std::f64::consts::{E, FRAC_1_SQRT_2, PI};
 
+// Kept identical to build-A-bot Python reference constant for bit-level DSR parity.
+#[allow(clippy::approx_constant)]
 pub const EULER_MASCHERONI: f64 = 0.5772156649015329;
 pub const MIN_TRIALS_FOR_EMPIRICAL_VAR: usize = 5;
 
@@ -384,7 +387,7 @@ pub fn cscv_pbo(columns: &[Vec<f64>], s_blocks: usize) -> f64 {
     if n_strats < 2 || t_len < s_blocks * 2 {
         return 0.5;
     }
-    if s_blocks % 2 != 0 || s_blocks < 2 {
+    if !s_blocks.is_multiple_of(2) || s_blocks < 2 {
         return f64::NAN;
     }
 

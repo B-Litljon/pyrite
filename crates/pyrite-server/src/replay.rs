@@ -89,6 +89,7 @@ pub struct ReplaySessionState {
 }
 
 impl ReplaySessionState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         vault_id: String,
         symbol: String,

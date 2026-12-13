@@ -17,6 +17,10 @@ pub struct RawPyriteConfig {
     pub experiments_dir: String,
     #[serde(default = "default_frontend_dist")]
     pub frontend_dist: String,
+    #[serde(default = "default_exports_dir")]
+    pub exports_dir: String,
+    #[serde(default = "default_canary_timeout_secs")]
+    pub canary_timeout_secs: u64,
 }
 
 fn default_bind_addr() -> String {
@@ -39,6 +43,14 @@ fn default_frontend_dist() -> String {
     "frontend/dist".to_string()
 }
 
+fn default_exports_dir() -> String {
+    "state/exports".to_string()
+}
+
+fn default_canary_timeout_secs() -> u64 {
+    300
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PyriteConfig {
     pub project_root: PathBuf,
@@ -49,6 +61,8 @@ pub struct PyriteConfig {
     pub oos_audit_log: PathBuf,
     pub experiments_dir: PathBuf,
     pub frontend_dist: PathBuf,
+    pub exports_dir: PathBuf,
+    pub canary_timeout_secs: u64,
 }
 
 impl PyriteConfig {
@@ -97,6 +111,8 @@ impl PyriteConfig {
             oos_audit_log: resolve_path(&project_root, &raw.oos_audit_log),
             experiments_dir: resolve_path(&project_root, &raw.experiments_dir),
             frontend_dist: resolve_path(&project_root, &raw.frontend_dist),
+            exports_dir: resolve_path(&project_root, &raw.exports_dir),
+            canary_timeout_secs: raw.canary_timeout_secs.clamp(10, 3600),
         })
     }
 
@@ -110,6 +126,8 @@ impl PyriteConfig {
             oos_audit_log: project_root.join("state/oos_audit.log"),
             experiments_dir: project_root.join("experiments"),
             frontend_dist: project_root.join("frontend/dist"),
+            exports_dir: project_root.join("state/exports"),
+            canary_timeout_secs: 60,
             bind_addr: "127.0.0.1:8788".to_string(),
             project_root,
             bab_root,
@@ -133,4 +151,16 @@ fn resolve_path(base: &Path, value: &str) -> PathBuf {
     } else {
         base.join(expanded)
     }
+}
+
+/// Returns `true` only when `bind_addr` targets a strict loopback host (`127.0.0.1`, `[::1]`, or `localhost`).
+pub fn is_loopback_bind_addr(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return rest.starts_with("::1]:");
+    }
+    let Some((host, _port)) = trimmed.rsplit_once(':') else {
+        return false;
+    };
+    matches!(host, "127.0.0.1" | "localhost")
 }

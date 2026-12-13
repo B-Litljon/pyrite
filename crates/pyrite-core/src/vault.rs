@@ -336,8 +336,24 @@ impl VaultEngine {
             timeframe
         };
 
-        let start_ms = start_date.and_then(parse_date_to_ms_start);
-        let end_ms = end_date.and_then(parse_date_to_ms_end);
+        let start_ms = match start_date.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Some(parse_date_to_ms_start(s).ok_or_else(|| {
+                anyhow!(
+                    "Unparseable start_date '{}' (expected YYYY-MM-DD, YYYY-MM-DD HH:MM[:SS], or RFC3339)",
+                    s
+                )
+            })?),
+            None => None,
+        };
+        let end_ms = match end_date.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Some(parse_date_to_ms_end(s).ok_or_else(|| {
+                anyhow!(
+                    "Unparseable end_date / cutoff_date '{}' (expected YYYY-MM-DD, YYYY-MM-DD HH:MM[:SS], or RFC3339)",
+                    s
+                )
+            })?),
+            None => None,
+        };
 
         let lf = match &entry.source {
             VaultSource::SealedDir { dir, manifest } => {
@@ -1222,8 +1238,15 @@ pub fn parse_date_to_ms_start(s: &str) -> Option<i64> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.timestamp_millis());
     }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
-        return Some(ndt.and_utc().timestamp_millis());
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(ndt.and_utc().timestamp_millis());
+        }
     }
     if let Ok(nd) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
         return Some(nd.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis());
@@ -1239,8 +1262,15 @@ pub fn parse_date_to_ms_end(s: &str) -> Option<i64> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.timestamp_millis());
     }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
-        return Some(ndt.and_utc().timestamp_millis());
+    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(ndt.and_utc().timestamp_millis());
+        }
+    }
+    for fmt in ["%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(ndt.and_utc().timestamp_millis() + 59_999);
+        }
     }
     if let Ok(nd) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
         return Some(nd.and_hms_opt(23, 59, 59)?.and_utc().timestamp_millis() + 999);

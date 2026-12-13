@@ -1,3 +1,5 @@
+use crate::falsification::canary::{load_weights_parquet, CanaryAuditReport};
+use crate::falsification::drawdowns::{detect_drawdown_events, DrawdownEvent};
 use crate::falsification::stats::{
     calendar_regime_concentration, compute_matrix_pbo, deflated_sharpe_ratio, effective_var_sr,
     hlz_haircut_sharpe, sample_moments_biased,
@@ -84,6 +86,8 @@ pub struct FalsificationRunRequest {
     pub commission_bps: Option<f64>,
     #[serde(default)]
     pub n_folds: Option<usize>,
+    #[serde(default)]
+    pub hypothesis_id: Option<String>,
 }
 
 fn default_tf() -> String {
@@ -107,6 +111,78 @@ pub struct FalsificationRunResult {
     pub equity_curve: Vec<TimeValuePoint>,
     pub drawdown_curve: Vec<TimeValuePoint>,
     pub trade_markers: Vec<TradeMarker>,
+    #[serde(default)]
+    pub drawdown_events: Vec<DrawdownEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_audit: Option<CanaryAuditReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ml_fold_boundaries: Vec<FoldRetrainMarker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ml_confidence_curve: Vec<TimeValuePoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureDriver {
+    pub feature: String,
+    pub contribution: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FoldRetrainMarker {
+    pub time: i64,
+    pub date_str: String,
+    pub fold_id: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalSignalPoint {
+    pub time: i64,
+    pub weight: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_prob: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_drivers: Vec<FeatureDriver>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalExperimentRequest {
+    pub title: String,
+    pub vault_id: String,
+    pub symbol: String,
+    #[serde(default = "default_tf")]
+    pub timeframe: String,
+    #[serde(default)]
+    pub signals: Vec<ExternalSignalPoint>,
+    #[serde(default)]
+    pub weights_parquet_path: Option<String>,
+    #[serde(default)]
+    pub hypothesis_id: Option<String>,
+    #[serde(default = "default_ext_slip")]
+    pub slippage_bps: f64,
+    #[serde(default = "default_ext_comm")]
+    pub commission_bps: f64,
+    #[serde(default)]
+    pub allow_short: bool,
+    #[serde(default = "default_ext_folds")]
+    pub n_folds: usize,
+    #[serde(default)]
+    pub notes: String,
+}
+
+fn default_ext_slip() -> f64 {
+    3.0
+}
+fn default_ext_comm() -> f64 {
+    1.0
+}
+fn default_ext_folds() -> usize {
+    4
 }
 
 #[derive(Debug, Clone)]
@@ -171,11 +247,11 @@ pub fn project_weights(raw_weights: &[Vec<f64>], meta: &StrategySpecMeta) -> Vec
             .position(|row| row.iter().any(|&w| w.abs() > 1e-12));
         if let Some(fa) = first_active {
             let mut current_w = proj[fa].clone();
-            for t in fa..t_len {
-                if (t - fa) % cadence == 0 {
-                    current_w = proj[t].clone();
+            for (offset, slot) in proj[fa..t_len].iter_mut().enumerate() {
+                if offset.is_multiple_of(cadence) {
+                    current_w = slot.clone();
                 }
-                proj[t] = current_w.clone();
+                *slot = current_w.clone();
             }
         }
     }
@@ -516,6 +592,25 @@ pub fn run_falsification_suite(
     let strategy = strategy_registry
         .get(&req.strategy_id)
         .ok_or_else(|| anyhow!("Unknown strategy_id '{}'", req.strategy_id))?;
+    run_falsification_with_strategy(vault_engine, strategy.as_ref(), vault_root, req)
+}
+
+pub fn run_falsification_with_strategy(
+    vault_engine: &VaultEngine,
+    strategy: &dyn Strategy,
+    vault_root: &Path,
+    req: &FalsificationRunRequest,
+) -> Result<FalsificationRunResult> {
+    run_falsification_with_strategy_and_history(vault_engine, strategy, vault_root, req, None)
+}
+
+pub fn run_falsification_with_strategy_and_history(
+    vault_engine: &VaultEngine,
+    strategy: &dyn Strategy,
+    vault_root: &Path,
+    req: &FalsificationRunRequest,
+    historical_vault_srs: Option<&[f64]>,
+) -> Result<FalsificationRunResult> {
     let meta = strategy.meta();
     let tf = Timeframe::parse(&req.timeframe)?;
 
@@ -533,7 +628,16 @@ pub fn run_falsification_suite(
     let n_folds = req.n_folds.unwrap_or(4).clamp(2, 8);
     let kill = meta.kill_criteria.clone();
 
-    let (base_sim, min_2x_sr_ann, pert_srs, pbo_log_rets, causality_diff, is_cutoff, purge_bars) =
+    let (
+        base_sim,
+        min_2x_sr_ann,
+        pert_srs,
+        pbo_log_rets,
+        causality_diff,
+        is_cutoff,
+        purge_bars,
+        drawdown_events,
+    ) =
         match meta.scope {
             StrategyScope::MultiAssetVault => {
                 let vault_meta = vault_engine
@@ -550,7 +654,7 @@ pub fn run_falsification_suite(
 
                 // Causality prefix-truncation check at 60% cutpoint
                 let causality_diff = check_panel_prefix_causality(
-                    strategy.as_ref(),
+                    strategy,
                     &panel,
                     &raw_base,
                     &req.params,
@@ -580,6 +684,8 @@ pub fn run_falsification_suite(
                     }
                 }
 
+                let dd_events = detect_drawdown_events(&base_sim.equity_curve, None, 6);
+
                 (
                     base_sim,
                     min_2x,
@@ -588,6 +694,7 @@ pub fn run_falsification_suite(
                     causality_diff,
                     panel.is_cutoff,
                     panel.purge_bars,
+                    dd_events,
                 )
             }
             StrategyScope::SingleSymbol => {
@@ -599,7 +706,7 @@ pub fn run_falsification_suite(
                 let base_sim = simulate_single_symbol(bars, &raw_base, &meta, &friction)?;
 
                 let causality_diff = check_symbol_prefix_causality(
-                    strategy.as_ref(),
+                    strategy,
                     bars,
                     &raw_base,
                     &req.params,
@@ -623,6 +730,8 @@ pub fn run_falsification_suite(
                     }
                 }
 
+                let dd_events = detect_drawdown_events(&base_sim.equity_curve, Some(bars), 6);
+
                 (
                     base_sim,
                     min_2x,
@@ -631,6 +740,7 @@ pub fn run_falsification_suite(
                     causality_diff,
                     bar_res.is_cutoff,
                     20usize,
+                    dd_events,
                 )
             }
         };
@@ -650,8 +760,11 @@ pub fn run_falsification_suite(
 
     let pbo = compute_matrix_pbo(&pbo_log_rets, true);
 
-    // Read-only lookup of historical selection trials in build-A-bot trial_ledger.sqlite3 if available
-    let mut trial_srs = read_ledger_selection_srs(vault_root, &req.vault_id);
+    // Unified DSR trial lookup: prefer Pyrite's SQLite unified ledger when passed, else fallback to legacy build-A-bot ledger
+    let mut trial_srs = match historical_vault_srs {
+        Some(srs) if !srs.is_empty() => srs.to_vec(),
+        _ => read_ledger_selection_srs(vault_root, &req.vault_id),
+    };
     if trial_srs.is_empty() {
         trial_srs.push(base_sim.sr_per_obs);
         for &psr in &pert_srs {
@@ -725,6 +838,307 @@ pub fn run_falsification_suite(
         equity_curve: base_sim.equity_curve,
         drawdown_curve: base_sim.drawdown_curve,
         trade_markers: base_sim.trade_markers,
+        drawdown_events,
+        hypothesis_id: req.hypothesis_id.clone(),
+        canary_audit: None,
+        ml_fold_boundaries: Vec::new(),
+        ml_confidence_curve: Vec::new(),
+    })
+}
+
+/// Evaluate externally generated causal model weights (e.g. from an LLM-trained ML model via MCP)
+/// strictly inside the vault's IS ceiling with full realistic execution, 2x friction stress,
+/// walk-forward folds, DSR, regime concentration, and severe drawdown detection.
+pub fn evaluate_external_experiment(
+    vault_engine: &VaultEngine,
+    vault_root: &Path,
+    req: &ExternalExperimentRequest,
+) -> Result<FalsificationRunResult> {
+    evaluate_external_experiment_with_options(vault_engine, vault_root, req, None, None)
+}
+
+pub fn evaluate_external_experiment_with_options(
+    vault_engine: &VaultEngine,
+    vault_root: &Path,
+    req: &ExternalExperimentRequest,
+    historical_vault_srs: Option<&[f64]>,
+    canary_audit: Option<CanaryAuditReport>,
+) -> Result<FalsificationRunResult> {
+    let loaded_signals: Vec<ExternalSignalPoint> = if !req.signals.is_empty() {
+        req.signals.clone()
+    } else if let Some(pq_path) = req.weights_parquet_path.as_deref() {
+        load_weights_parquet(Path::new(pq_path))?
+    } else {
+        return Err(anyhow!(
+            "Either 'signals' array or 'weights_parquet_path' must be provided"
+        ));
+    };
+
+    if loaded_signals.is_empty() {
+        return Err(anyhow!("signals list cannot be empty"));
+    }
+    if req.slippage_bps + req.commission_bps <= 0.0 {
+        return Err(anyhow!(
+            "Zero-cost simulations are disallowed (slippage_bps + commission_bps must be > 0)"
+        ));
+    }
+
+    let tf = Timeframe::parse(&req.timeframe)?;
+    let bar_res = vault_engine.load_bars(&req.vault_id, &req.symbol, tf, None, None, None)?;
+    let bars = &bar_res.bars;
+    if bars.len() < 30 {
+        return Err(anyhow!("Insufficient IS bars ({}) for evaluation", bars.len()));
+    }
+
+    // Align external signals strictly onto IS bars (anything past IS cutoff is ignored!)
+    let mut sig_sorted = loaded_signals;
+    sig_sorted.sort_by_key(|s| s.time);
+
+    let mut raw_weights = vec![0.0f64; bars.len()];
+    let mut aligned_signals: Vec<Option<ExternalSignalPoint>> = vec![None; bars.len()];
+    let mut ml_fold_boundaries = Vec::new();
+    let mut ml_confidence_curve = Vec::new();
+    let mut last_fold: Option<i32> = None;
+
+    let mut si = 0usize;
+    let mut last_w = 0.0f64;
+    let mut last_sig: Option<ExternalSignalPoint> = None;
+    for (i, b) in bars.iter().enumerate() {
+        let mut matched_exact: Option<ExternalSignalPoint> = None;
+        while si < sig_sorted.len() && sig_sorted[si].time <= b.time {
+            let mut sig = sig_sorted[si].clone();
+            let mut w = sig.weight;
+            if !w.is_finite() {
+                w = 0.0;
+            }
+            if !req.allow_short {
+                w = w.max(0.0);
+            }
+            w = w.clamp(-1.0, 1.0);
+            sig.weight = w;
+            last_w = w;
+            matched_exact = Some(sig.clone());
+            last_sig = Some(sig);
+            si += 1;
+        }
+        raw_weights[i] = last_w;
+        let cur_sig = matched_exact.or_else(|| last_sig.clone());
+        if let Some(ref s) = cur_sig {
+            if let Some(fid) = s.fold_id {
+                if last_fold != Some(fid) {
+                    ml_fold_boundaries.push(FoldRetrainMarker {
+                        time: b.time,
+                        date_str: b.date_str.clone(),
+                        fold_id: fid,
+                    });
+                    last_fold = Some(fid);
+                }
+            }
+            if let Some(val) = s.confidence.or(s.raw_prob) {
+                if val.is_finite() {
+                    ml_confidence_curve.push(TimeValuePoint {
+                        time: b.time,
+                        value: val,
+                    });
+                }
+            }
+        }
+        aligned_signals[i] = cur_sig;
+    }
+
+    let friction = FrictionConfig {
+        slippage_bps: req.slippage_bps.max(0.0),
+        commission_bps: req.commission_bps.max(0.0),
+        spread_mult: 1.0,
+        delay_bars: 0,
+    };
+
+    let meta = StrategySpecMeta {
+        id: format!(
+            "ext_{}",
+            req.title
+                .to_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect::<String>()
+                .trim_matches('_')
+        ),
+        name: format!("{} [External Model]", req.title),
+        description: if req.notes.is_empty() {
+            "External model weights submitted via Pyrite MCP / API and audited strictly on IS data."
+                .to_string()
+        } else {
+            req.notes.clone()
+        },
+        scope: StrategyScope::SingleSymbol,
+        reference_blueprint: "External Model Submission (MCP / CLI Runner)".to_string(),
+        recommended_vaults: vec![req.vault_id.clone()],
+        allow_short: req.allow_short,
+        max_gross_leverage: 1.0,
+        max_position_weight: 1.0,
+        rebalance_cadence_bars: 1,
+        feature_lookback_bars: 0,
+        max_holding_bars: 20,
+        default_friction: friction.clone(),
+        kill_criteria: KillCriteriaConfig::default(),
+        param_schema: Vec::new(),
+    };
+
+    let base_sim = simulate_single_symbol(bars, &raw_weights, &meta, &friction)?;
+    let sim_2x_d0 = simulate_single_symbol(bars, &raw_weights, &meta, &friction.stressed_2x(0))?;
+    let sim_2x_d1 = simulate_single_symbol(bars, &raw_weights, &meta, &friction.stressed_2x(1))?;
+    let min_2x = sim_2x_d0.sr_ann.min(sim_2x_d1.sr_ann);
+
+    // Perturb signal scaling/smoothing as stability proxy for external weights
+    let scaled_down: Vec<f64> = raw_weights.iter().map(|&w| w * 0.8).collect();
+    let lag1: Vec<f64> = (0..raw_weights.len())
+        .map(|i| if i == 0 { 0.0 } else { raw_weights[i - 1] })
+        .collect();
+    let mut pbo_cols = vec![base_sim.log_returns.clone()];
+    let mut pert_srs = Vec::new();
+    for alt in [&scaled_down, &lag1] {
+        if let Ok(psim) = simulate_single_symbol(bars, alt, &meta, &friction) {
+            pert_srs.push(psim.sr_ann);
+            pbo_cols.push(psim.log_returns);
+        }
+    }
+    let median_pert_sr = if pert_srs.is_empty() {
+        0.0
+    } else {
+        pert_srs.iter().sum::<f64>() / (pert_srs.len() as f64)
+    };
+    let pbo = compute_matrix_pbo(&pbo_cols, true);
+
+    let mut trial_srs = match historical_vault_srs {
+        Some(srs) if !srs.is_empty() => srs.to_vec(),
+        _ => read_ledger_selection_srs(vault_root, &req.vault_id),
+    };
+    if trial_srs.is_empty() {
+        trial_srs.push(base_sim.sr_per_obs);
+        for &psr in &pert_srs {
+            trial_srs.push(psr / base_sim.periods_per_year.sqrt());
+        }
+    }
+    let dsr_n_trials = trial_srs.len().max(1);
+    let (_, _, var_eff) = effective_var_sr(&trial_srs, base_sim.n_obs);
+    let dsr = deflated_sharpe_ratio(
+        base_sim.sr_per_obs,
+        dsr_n_trials,
+        base_sim.n_obs,
+        base_sim.skew,
+        base_sim.kurt,
+        Some(var_eff),
+    );
+    let hlz_haircut_sr = hlz_haircut_sharpe(
+        base_sim.sr_per_obs,
+        dsr_n_trials,
+        base_sim.skew,
+        base_sim.kurt,
+        base_sim.n_obs,
+    ) * base_sim.periods_per_year.sqrt();
+
+    let effective_canary = canary_audit.unwrap_or_else(CanaryAuditReport::unverified_no_runner);
+    let causality_diff_for_card = if effective_canary.max_abs_diff.is_finite() {
+        effective_canary.max_abs_diff
+    } else {
+        1.0
+    };
+
+    let mut scorecard = build_scorecard(
+        &base_sim,
+        min_2x,
+        median_pert_sr,
+        dsr,
+        dsr_n_trials,
+        pbo,
+        hlz_haircut_sr,
+        causality_diff_for_card,
+        &meta.kill_criteria,
+    );
+
+    // Override the causality gate strictly according to the Truncated-Prefix Canary verdict (ADR-003)
+    if let Some(c_gate) = scorecard.gates.iter_mut().find(|g| g.gate_id == "causality") {
+        c_gate.threshold = effective_canary.tolerance;
+        c_gate.passed = effective_canary.passed;
+        c_gate.observed = if effective_canary.max_abs_diff.is_finite() {
+            effective_canary.max_abs_diff
+        } else {
+            -1.0
+        };
+        c_gate.detail = format!(
+            "[{}] {}",
+            effective_canary.status, effective_canary.detail
+        );
+    }
+    scorecard.passed_gates = scorecard.gates.iter().filter(|g| g.passed).count();
+    scorecard.verdict = if scorecard.passed_gates == scorecard.total_gates {
+        "SURVIVED_IS_GATES".to_string()
+    } else {
+        "FALSIFIED_IS".to_string()
+    };
+
+    let n_folds = req.n_folds.clamp(2, 8);
+    let walk_forward_folds = evaluate_walk_forward_folds(
+        &base_sim.net_returns,
+        &base_sim.eval_dates_sec,
+        &base_sim.eval_date_labels,
+        base_sim.periods_per_year,
+        n_folds,
+        20,
+    );
+    let regime_blocks = evaluate_regime_blocks(
+        &base_sim.net_returns,
+        &base_sim.eval_date_labels,
+        base_sim.periods_per_year,
+        4,
+    );
+    let mut drawdown_events = detect_drawdown_events(&base_sim.equity_curve, Some(bars), 6);
+
+    // Enrich severe drawdown events with ML probabilities & Top-3 SHAP feature drivers (P3=Option B)
+    let sig_by_time: std::collections::HashMap<i64, ExternalSignalPoint> = bars
+        .iter()
+        .zip(aligned_signals.iter())
+        .filter_map(|(b, opt)| opt.as_ref().map(|s| (b.time, s.clone())))
+        .collect();
+    for ev in &mut drawdown_events {
+        if let Some(sig) = sig_by_time.get(&ev.worst_bar_time) {
+            ev.worst_bar_prob = sig.raw_prob;
+            ev.worst_bar_confidence = sig.confidence;
+            ev.worst_bar_drivers = sig.top_drivers.iter().take(3).cloned().collect();
+        }
+    }
+
+    let run_id = format!(
+        "ext_run_{}",
+        chrono::Utc::now().timestamp_millis()
+    );
+
+    Ok(FalsificationRunResult {
+        run_id,
+        vault_id: req.vault_id.clone(),
+        symbol: req.symbol.clone(),
+        timeframe: tf.as_str().to_string(),
+        strategy_id: meta.id,
+        strategy_name: meta.name,
+        is_cutoff: bar_res.is_cutoff,
+        params: serde_json::json!({
+            "source": "external_model",
+            "signals_submitted": sig_sorted.len(),
+            "hypothesis_id": req.hypothesis_id,
+            "notes": req.notes,
+        }),
+        friction,
+        scorecard,
+        walk_forward_folds,
+        regime_blocks,
+        equity_curve: base_sim.equity_curve,
+        drawdown_curve: base_sim.drawdown_curve,
+        trade_markers: base_sim.trade_markers,
+        drawdown_events,
+        hypothesis_id: req.hypothesis_id.clone(),
+        canary_audit: Some(effective_canary),
+        ml_fold_boundaries,
+        ml_confidence_curve,
     })
 }
 

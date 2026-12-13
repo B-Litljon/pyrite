@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Shield, Layers, FlaskConical, Flame } from "lucide-react";
+import { Shield, Layers, FlaskConical } from "lucide-react";
 import { api, replayWsUrl } from "./api";
 import { ChartCanvas } from "./components/ChartCanvas";
 import { DrawingToolbar } from "./components/DrawingToolbar";
@@ -9,12 +9,16 @@ import { ReplayControls } from "./components/ReplayControls";
 import type {
   ActiveIndicatorConfig,
   ArtifactCatalogEntry,
+  CustomStrategyRecord,
   DrawingRecord,
   DrawingToolType,
+  DslStrategySpec,
   FalsificationResultView,
   HealthResponse,
+  HypothesisRecord,
   IndicatorCatalogEntry,
   IndicatorOutput,
+  McpInfo,
   OhlcvBar,
   ReplayServerMsg,
   StrategyRunSummary,
@@ -30,6 +34,10 @@ export const App: React.FC = () => {
   const [vaults, setVaults] = useState<VaultMetadata[]>([]);
   const [indicatorCatalog, setIndicatorCatalog] = useState<IndicatorCatalogEntry[]>([]);
   const [strategies, setStrategies] = useState<StrategySpecMeta[]>([]);
+  const [customStrategies, setCustomStrategies] = useState<CustomStrategyRecord[]>([]);
+  const [dslPresets, setDslPresets] = useState<DslStrategySpec[]>([]);
+  const [hypotheses, setHypotheses] = useState<HypothesisRecord[]>([]);
+  const [mcpInfo, setMcpInfo] = useState<McpInfo | null>(null);
   const [artifacts, setArtifacts] = useState<ArtifactCatalogEntry[]>([]);
   const [recentRuns, setRecentRuns] = useState<StrategyRunSummary[]>([]);
 
@@ -86,20 +94,28 @@ export const App: React.FC = () => {
     let alive = true;
     (async () => {
       try {
-        const [h, vList, indCat, stratCat, artList, savedLayout] = await Promise.all([
-          api.health(),
-          api.listVaults(),
-          api.indicatorCatalog(),
-          api.strategyCatalog(),
-          api.listArtifacts(),
-          api.getLayout().catch(() => null),
-        ]);
+        const [h, vList, indCat, stratCat, artList, savedLayout, customData, mcp, hyps] =
+          await Promise.all([
+            api.health(),
+            api.listVaults(),
+            api.indicatorCatalog(),
+            api.strategyCatalog(),
+            api.listArtifacts(),
+            api.getLayout().catch(() => null),
+            api.listCustomStrategies().catch(() => ({ saved: [], presets: [] })),
+            api.getMcpInfo().catch(() => null),
+            api.listHypotheses().catch(() => []),
+          ]);
         if (!alive) return;
         setHealth(h);
         setVaults(vList);
         setIndicatorCatalog(indCat);
         setStrategies(stratCat);
         setArtifacts(artList);
+        setCustomStrategies(customData.saved);
+        setDslPresets(customData.presets);
+        setMcpInfo(mcp);
+        setHypotheses(hyps);
 
         const defaultVault =
           (savedLayout &&
@@ -435,6 +451,7 @@ export const App: React.FC = () => {
     slippage_bps: number;
     commission_bps: number;
     n_folds: number;
+    hypothesis_id?: string;
   }) => {
     setFalsLoading(true);
     setFalsError(null);
@@ -447,10 +464,31 @@ export const App: React.FC = () => {
       });
       setFalsification(res);
       api.listRuns(vaultId).then(setRecentRuns).catch(() => {});
+      api.listHypotheses().then(setHypotheses).catch(() => {});
     } catch (e) {
       setFalsError(e instanceof Error ? e.message : String(e));
     } finally {
       setFalsLoading(false);
+    }
+  };
+
+  const handleOpenHypothesis = async (payload: {
+    title: string;
+    thesis: string;
+    trial_budget: number;
+  }) => {
+    setFalsError(null);
+    try {
+      await api.openHypothesis({
+        ...payload,
+        vault_id: vaultId,
+        symbol,
+        timeframe,
+      });
+      const hyps = await api.listHypotheses();
+      setHypotheses(hyps);
+    } catch (e) {
+      setFalsError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -476,6 +514,85 @@ export const App: React.FC = () => {
     }
   };
 
+  const refreshStrategiesAndExternal = useCallback(() => {
+    api.strategyCatalog().then(setStrategies).catch(() => {});
+    api.listHypotheses().then(setHypotheses).catch(() => {});
+    api
+      .listCustomStrategies()
+      .then((d) => {
+        setCustomStrategies(d.saved);
+        setDslPresets(d.presets);
+      })
+      .catch(() => {});
+    if (vaultId) {
+      api.listRuns(vaultId).then(setRecentRuns).catch(() => {});
+      if (symbol) {
+        api.listDrawings(vaultId, symbol, timeframe).then(setDrawings).catch(() => {});
+      }
+    }
+  }, [vaultId, symbol, timeframe]);
+
+  const handleSaveCustomStrategy = async (spec: DslStrategySpec) => {
+    setFalsError(null);
+    try {
+      await api.saveCustomStrategy(spec);
+      refreshStrategiesAndExternal();
+    } catch (e) {
+      setFalsError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleDeleteCustomStrategy = async (id: string) => {
+    setFalsError(null);
+    try {
+      await api.deleteCustomStrategy(id);
+      refreshStrategiesAndExternal();
+    } catch (e) {
+      setFalsError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleRunCustomStrategy = async (spec: DslStrategySpec, save: boolean) => {
+    setFalsLoading(true);
+    setFalsError(null);
+    try {
+      const res = await api.runCustomStrategy({
+        vault_id: vaultId,
+        symbol,
+        timeframe,
+        spec,
+        save,
+        n_folds: 4,
+      });
+      setFalsification(res);
+      refreshStrategiesAndExternal();
+    } catch (e) {
+      setFalsError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFalsLoading(false);
+    }
+  };
+
+  const handleLoadStoredRun = async (runId: string) => {
+    setFalsLoading(true);
+    setFalsError(null);
+    try {
+      const res = await api.getExperiment(runId);
+      setFalsification(res);
+      if (res.vault_id && vaults.some((v) => v.dataset_id === res.vault_id)) {
+        const targetVault = vaults.find((v) => v.dataset_id === res.vault_id)!;
+        setVaultId(targetVault.dataset_id);
+        if (res.symbol && targetVault.symbols.includes(res.symbol)) {
+          setSymbol(res.symbol);
+        }
+      }
+    } catch (e) {
+      setFalsError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFalsLoading(false);
+    }
+  };
+
   const displayBars = replayActive ? replayBars : bars;
   const displayIndicators = replayActive ? replayIndicators : indicatorOutputs;
   const currentReplayDate =
@@ -486,7 +603,13 @@ export const App: React.FC = () => {
       {/* Top Workbench Header */}
       <header className="topbar">
         <div className="brand">
-          <Flame size={17} color="#f59e0b" />
+          <img
+            src="/favicon-64x64.png"
+            alt="Pyrite"
+            width={24}
+            height={24}
+            style={{ borderRadius: 5, display: "block", flexShrink: 0 }}
+          />
           <span>PYRITE</span>
           <span className="brand-sub">FALSIFICATION LAB</span>
         </div>
@@ -658,13 +781,24 @@ export const App: React.FC = () => {
                 symbol={symbol}
                 timeframe={timeframe}
                 strategies={strategies}
+                indicatorCatalog={indicatorCatalog}
+                customStrategies={customStrategies}
+                dslPresets={dslPresets}
+                hypotheses={hypotheses}
+                mcpInfo={mcpInfo}
                 artifacts={artifacts}
                 recentRuns={recentRuns}
                 activeResult={falsification}
                 loading={falsLoading}
                 error={falsError}
                 onRunStrategy={handleRunStrategy}
+                onOpenHypothesis={handleOpenHypothesis}
+                onSaveCustomStrategy={handleSaveCustomStrategy}
+                onDeleteCustomStrategy={handleDeleteCustomStrategy}
+                onRunCustomStrategy={handleRunCustomStrategy}
                 onLoadArtifact={handleLoadArtifact}
+                onLoadStoredRun={handleLoadStoredRun}
+                onRefreshExternal={refreshStrategiesAndExternal}
                 onClearResult={() => setFalsification(null)}
               />
             ) : (

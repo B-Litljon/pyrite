@@ -2,11 +2,16 @@ import type {
   ActiveIndicatorConfig,
   ArtifactCatalogEntry,
   BarQueryResult,
+  CustomStrategyRecord,
   DrawingRecord,
+  DropInvestigationReport,
+  DslStrategySpec,
   FalsificationResultView,
   HealthResponse,
+  HypothesisRecord,
   IndicatorCatalogEntry,
   IndicatorOutput,
+  McpInfo,
   StrategyRunSummary,
   StrategySpecMeta,
   VaultMetadata,
@@ -79,6 +84,7 @@ export const api = {
     slippage_bps?: number;
     commission_bps?: number;
     n_folds?: number;
+    hypothesis_id?: string;
   }): Promise<FalsificationResultView> => {
     const raw = await fetchJson<{
       run_id: string;
@@ -92,6 +98,11 @@ export const api = {
       equity_curve: FalsificationResultView["equity_curve"];
       drawdown_curve: FalsificationResultView["drawdown_curve"];
       trade_markers: FalsificationResultView["trade_markers"];
+      drawdown_events?: FalsificationResultView["drawdown_events"];
+      hypothesis_id?: string | null;
+      canary_audit?: FalsificationResultView["canary_audit"];
+      ml_fold_boundaries?: FalsificationResultView["ml_fold_boundaries"];
+      ml_confidence_curve?: FalsificationResultView["ml_confidence_curve"];
     }>("/api/falsification/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -110,8 +121,170 @@ export const api = {
       equity_curve: raw.equity_curve,
       drawdown_curve: raw.drawdown_curve,
       trade_markers: raw.trade_markers,
+      drawdown_events: raw.drawdown_events ?? [],
+      hypothesis_id: raw.hypothesis_id ?? null,
+      canary_audit: raw.canary_audit ?? null,
+      ml_fold_boundaries: raw.ml_fold_boundaries ?? [],
+      ml_confidence_curve: raw.ml_confidence_curve ?? [],
     };
   },
+
+  listCustomStrategies: () =>
+    fetchJson<{ saved: CustomStrategyRecord[]; presets: DslStrategySpec[] }>(
+      "/api/custom-strategies",
+    ),
+
+  saveCustomStrategy: (spec: DslStrategySpec) =>
+    fetchJson<CustomStrategyRecord>("/api/custom-strategies", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(spec),
+    }),
+
+  deleteCustomStrategy: (id: string) =>
+    fetchJson<{ deleted: boolean; id: string }>(
+      `/api/custom-strategies/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+
+  runCustomStrategy: async (payload: {
+    vault_id: string;
+    symbol: string;
+    timeframe: string;
+    spec: DslStrategySpec;
+    save: boolean;
+    n_folds?: number;
+  }): Promise<FalsificationResultView> => {
+    const raw = await fetchJson<{
+      run_id: string;
+      vault_id: string;
+      symbol: string;
+      strategy_name: string;
+      is_cutoff: string;
+      scorecard: FalsificationResultView["scorecard"];
+      walk_forward_folds: FalsificationResultView["walk_forward_folds"];
+      regime_blocks: FalsificationResultView["regime_blocks"];
+      equity_curve: FalsificationResultView["equity_curve"];
+      drawdown_curve: FalsificationResultView["drawdown_curve"];
+      trade_markers: FalsificationResultView["trade_markers"];
+      drawdown_events?: FalsificationResultView["drawdown_events"];
+    }>("/api/custom-strategies/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return {
+      id: raw.run_id,
+      title: raw.strategy_name,
+      source: "dsl_strategy",
+      vault_id: raw.vault_id,
+      symbol: raw.symbol,
+      is_cutoff: raw.is_cutoff,
+      scorecard: raw.scorecard,
+      walk_forward_folds: raw.walk_forward_folds,
+      regime_blocks: raw.regime_blocks,
+      equity_curve: raw.equity_curve,
+      drawdown_curve: raw.drawdown_curve,
+      trade_markers: raw.trade_markers,
+      drawdown_events: raw.drawdown_events ?? [],
+    };
+  },
+
+  getExperiment: async (runId: string): Promise<FalsificationResultView> => {
+    const rec = await fetchJson<{
+      run_id: string;
+      source: string;
+      result: {
+        run_id: string;
+        vault_id: string;
+        symbol: string;
+        strategy_name: string;
+        is_cutoff: string;
+        scorecard: FalsificationResultView["scorecard"];
+        walk_forward_folds: FalsificationResultView["walk_forward_folds"];
+        regime_blocks: FalsificationResultView["regime_blocks"];
+        equity_curve: FalsificationResultView["equity_curve"];
+        drawdown_curve: FalsificationResultView["drawdown_curve"];
+        trade_markers: FalsificationResultView["trade_markers"];
+        drawdown_events?: FalsificationResultView["drawdown_events"];
+        hypothesis_id?: string | null;
+        canary_audit?: FalsificationResultView["canary_audit"];
+        ml_fold_boundaries?: FalsificationResultView["ml_fold_boundaries"];
+        ml_confidence_curve?: FalsificationResultView["ml_confidence_curve"];
+      };
+    }>(`/api/experiments/${encodeURIComponent(runId)}`);
+    const raw = rec.result;
+    return {
+      id: raw.run_id,
+      title: raw.strategy_name,
+      source:
+        rec.source.includes("external")
+          ? "external_model"
+          : rec.source.includes("dsl")
+            ? "dsl_strategy"
+            : "native_strategy",
+      vault_id: raw.vault_id,
+      symbol: raw.symbol,
+      is_cutoff: raw.is_cutoff,
+      scorecard: raw.scorecard,
+      walk_forward_folds: raw.walk_forward_folds,
+      regime_blocks: raw.regime_blocks,
+      equity_curve: raw.equity_curve,
+      drawdown_curve: raw.drawdown_curve,
+      trade_markers: raw.trade_markers,
+      drawdown_events: raw.drawdown_events ?? [],
+      hypothesis_id: raw.hypothesis_id ?? null,
+      canary_audit: raw.canary_audit ?? null,
+      ml_fold_boundaries: raw.ml_fold_boundaries ?? [],
+      ml_confidence_curve: raw.ml_confidence_curve ?? [],
+    };
+  },
+
+  listHypotheses: (vaultId?: string) => {
+    const qs = vaultId ? `?vault_id=${encodeURIComponent(vaultId)}` : "";
+    return fetchJson<HypothesisRecord[]>(`/api/hypotheses${qs}`);
+  },
+
+  openHypothesis: (payload: {
+    title: string;
+    thesis: string;
+    vault_id: string;
+    symbol: string;
+    timeframe?: string;
+    target_metric?: string;
+    trial_budget?: number;
+  }) =>
+    fetchJson<HypothesisRecord>("/api/hypotheses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  closeHypothesis: (hypothesisId: string, status: "FALSIFIED" | "ARCHIVED" | "EXHAUSTED") =>
+    fetchJson<HypothesisRecord>(
+      `/api/hypotheses/${encodeURIComponent(hypothesisId)}/close`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      },
+    ),
+
+  investigateDrop: (payload: {
+    vault_id: string;
+    symbol: string;
+    timeframe: string;
+    date: string;
+    window_days?: number;
+    auto_pin_note?: boolean;
+  }) =>
+    fetchJson<DropInvestigationReport>("/api/investigate/drop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  getMcpInfo: () => fetchJson<McpInfo>("/api/mcp/info"),
 
   listRuns: (vaultId?: string) => {
     const qs = vaultId
@@ -135,6 +308,7 @@ export const api = {
       equity_curve: FalsificationResultView["equity_curve"];
       drawdown_curve: FalsificationResultView["drawdown_curve"];
       trade_markers: FalsificationResultView["trade_markers"];
+      drawdown_events?: FalsificationResultView["drawdown_events"];
     }>(`/api/artifacts/load?id=${encodeURIComponent(id)}`);
     return {
       id: raw.id,
@@ -149,6 +323,7 @@ export const api = {
       equity_curve: raw.equity_curve,
       drawdown_curve: raw.drawdown_curve,
       trade_markers: raw.trade_markers,
+      drawdown_events: raw.drawdown_events ?? [],
     };
   },
 

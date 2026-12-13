@@ -6,13 +6,16 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+thiserror.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rusqlite.workspace = true
+libc = "0.2"
 pyrite-core = { path = "../pyrite-core" }
 axum = { version = "0.7.9", features = ["ws", "macros"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "signal", "sync", "time", "net"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "signal", "sync", "time", "net", "io-std", "io-util", "process"] }
 tower-http = { version = "0.5.2", features = ["fs", "cors", "trace", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

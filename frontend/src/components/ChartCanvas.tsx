@@ -738,6 +738,34 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
             </g>
           ))}
 
+          {/* ML Walk-Forward Retrain Fold Boundaries */}
+          {(falsification?.ml_fold_boundaries ?? []).map((fb, idx) => {
+            const x = timeToX(fb.time);
+            if (x === null) return null;
+            return (
+              <g key={`mlf_${fb.fold_id}_${idx}`} style={{ pointerEvents: "none" }}>
+                <line
+                  x1={x}
+                  y1={0}
+                  x2={x}
+                  y2="100%"
+                  stroke="rgba(34, 211, 238, 0.55)"
+                  strokeWidth={1.2}
+                  strokeDasharray="3 3"
+                />
+                <text
+                  x={x + 4}
+                  y={50}
+                  fill="#22d3ee"
+                  fontSize={9}
+                  fontFamily="monospace"
+                >
+                  ML-F{fb.fold_id}
+                </text>
+              </g>
+            );
+          })}
+
           {/* Persisted SQLite Drawings */}
           {void viewportTick}
           {drawings.map((d) => renderDrawing(d, false))}
@@ -797,6 +825,20 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = ({
           onRangeChange={(r) => syncFromSource("__equity__", r)}
         />
       )}
+
+      {/* Synchronized ML Confidence / Probability Pane (when external model supplies diagnostics) */}
+      {falsification &&
+        falsification.ml_confidence_curve &&
+        falsification.ml_confidence_curve.length > 0 && (
+          <MlConfidencePane
+            result={falsification}
+            registerChart={(ch) => {
+              if (ch) childChartsRef.current.set("__ml_conf__", ch);
+              else childChartsRef.current.delete("__ml_conf__");
+            }}
+            onRangeChange={(r) => syncFromSource("__ml_conf__", r)}
+          />
+        )}
     </div>
   );
 };
@@ -815,6 +857,10 @@ const IndicatorSubPane: React.FC<IndicatorSubPaneProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRefs = useRef<(ISeriesApi<"Line"> | ISeriesApi<"Histogram">)[]>([]);
+  const registerRef = useRef(registerChart);
+  registerRef.current = registerChart;
+  const onRangeRef = useRef(onRangeChange);
+  onRangeRef.current = onRangeChange;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -835,7 +881,7 @@ const IndicatorSubPane: React.FC<IndicatorSubPaneProps> = ({
       width: el.clientWidth,
       height: el.clientHeight,
     });
-    chart.timeScale().subscribeVisibleLogicalRangeChange(onRangeChange);
+    chart.timeScale().subscribeVisibleLogicalRangeChange((r) => onRangeRef.current(r));
     const ro = new ResizeObserver(() => {
       if (el.clientWidth > 0 && el.clientHeight > 0) {
         chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
@@ -843,15 +889,15 @@ const IndicatorSubPane: React.FC<IndicatorSubPaneProps> = ({
     });
     ro.observe(el);
     chartRef.current = chart;
-    registerChart(chart);
+    registerRef.current(chart);
     return () => {
       ro.disconnect();
-      registerChart(null);
+      registerRef.current(null);
       chart.remove();
       chartRef.current = null;
       seriesRefs.current = [];
     };
-  }, [onRangeChange, registerChart]);
+  }, []);
 
   useEffect(() => {
     const ch = chartRef.current;
@@ -933,6 +979,10 @@ const EquityDrawdownPane: React.FC<EquityDrawdownPaneProps> = ({
   const chartRef = useRef<IChartApi | null>(null);
   const eqSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const ddSeriesRef = useRef<ISeriesApi<"Area"> | null>(null);
+  const registerRef = useRef(registerChart);
+  registerRef.current = registerChart;
+  const onRangeRef = useRef(onRangeChange);
+  onRangeRef.current = onRangeChange;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -968,7 +1018,7 @@ const EquityDrawdownPane: React.FC<EquityDrawdownPaneProps> = ({
       priceScaleId: "left",
     });
 
-    chart.timeScale().subscribeVisibleLogicalRangeChange(onRangeChange);
+    chart.timeScale().subscribeVisibleLogicalRangeChange((r) => onRangeRef.current(r));
     const ro = new ResizeObserver(() => {
       if (el.clientWidth > 0 && el.clientHeight > 0) {
         chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
@@ -979,17 +1029,17 @@ const EquityDrawdownPane: React.FC<EquityDrawdownPaneProps> = ({
     chartRef.current = chart;
     eqSeriesRef.current = eqSeries;
     ddSeriesRef.current = ddSeries;
-    registerChart(chart);
+    registerRef.current(chart);
 
     return () => {
       ro.disconnect();
-      registerChart(null);
+      registerRef.current(null);
       chart.remove();
       chartRef.current = null;
       eqSeriesRef.current = null;
       ddSeriesRef.current = null;
     };
-  }, [onRangeChange, registerChart]);
+  }, []);
 
   useEffect(() => {
     const eqS = eqSeriesRef.current;
@@ -1019,6 +1069,92 @@ const EquityDrawdownPane: React.FC<EquityDrawdownPaneProps> = ({
         {result.scorecard.sr_annualized >= 0 ? "+" : ""}
         {result.scorecard.sr_annualized.toFixed(2)} · MaxDD -
         {(result.scorecard.max_drawdown * 100).toFixed(2)}%
+      </div>
+      <div ref={containerRef} style={{ width: "100%", height: "100%" }} />
+    </div>
+  );
+};
+
+const MlConfidencePane: React.FC<EquityDrawdownPaneProps> = ({
+  result,
+  registerChart,
+  onRangeChange,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const lineRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const registerRef = useRef(registerChart);
+  registerRef.current = registerChart;
+  const onRangeRef = useRef(onRangeChange);
+  onRangeRef.current = onRangeChange;
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const chart = createChart(el, {
+      layout: {
+        background: { type: ColorType.Solid, color: "#0b0f17" },
+        textColor: "#94a3b8",
+        fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+        fontSize: 10,
+      },
+      grid: {
+        vertLines: { color: "rgba(31, 41, 55, 0.45)" },
+        horzLines: { color: "rgba(31, 41, 55, 0.45)" },
+      },
+      rightPriceScale: { borderColor: "#1f2937" },
+      timeScale: { borderColor: "#1f2937", timeVisible: true, secondsVisible: false },
+      width: el.clientWidth,
+      height: el.clientHeight,
+    });
+    const ls = chart.addLineSeries({
+      color: "#22d3ee",
+      lineWidth: 2,
+      priceLineVisible: false,
+    });
+    ls.createPriceLine({
+      price: 0.5,
+      color: "rgba(148, 163, 184, 0.35)",
+      lineWidth: 1,
+      lineStyle: LineStyle.Dotted,
+      axisLabelVisible: false,
+    });
+    chart.timeScale().subscribeVisibleLogicalRangeChange((r) => onRangeRef.current(r));
+    const ro = new ResizeObserver(() => {
+      if (el.clientWidth > 0 && el.clientHeight > 0) {
+        chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
+      }
+    });
+    ro.observe(el);
+    chartRef.current = chart;
+    lineRef.current = ls;
+    registerRef.current(chart);
+    return () => {
+      ro.disconnect();
+      registerRef.current(null);
+      chart.remove();
+      chartRef.current = null;
+      lineRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const ls = lineRef.current;
+    const ch = chartRef.current;
+    if (!ls || !ch) return;
+    const pts = dedupeAndSort(result.ml_confidence_curve ?? []).map((p) => ({
+      time: toUtcTime(p.time),
+      value: p.value,
+    }));
+    ls.setData(pts);
+    ch.timeScale().fitContent();
+  }, [result]);
+
+  return (
+    <div className="pane-wrapper pane-sub">
+      <div className="pane-label">
+        ML MODEL CONFIDENCE / PROBABILITY · {result.title} (
+        {result.ml_fold_boundaries?.length ?? 0} retrain folds)
       </div>
       <div ref={containerRef} style={{ width: "100%", height: "100%" }} />
     </div>

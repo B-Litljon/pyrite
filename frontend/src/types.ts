@@ -68,6 +68,7 @@ export type IndicatorPlacement = "price_overlay" | "sub_pane";
 export interface IndicatorCatalogEntry {
   id: string;
   name: string;
+  category: string;
   description: string;
   placement: IndicatorPlacement;
   param_schema: ParamSchema[];
@@ -184,7 +185,7 @@ export interface TradeMarker {
 export interface KillGateCheck {
   gate_id: string;
   label: string;
-  observed: number;
+  observed: number | null;
   threshold: number;
   comparator: string;
   passed: boolean;
@@ -212,7 +213,7 @@ export interface KillGateScorecard {
   dsr_n_trials: number;
   pbo: number;
   hlz_haircut_sr: number;
-  causality_prefix_max_diff: number;
+  causality_prefix_max_diff: number | null;
   gates: KillGateCheck[];
 }
 
@@ -242,10 +243,183 @@ export interface RegimeBlock {
   positive_share: number;
 }
 
+export interface FeatureDriver {
+  feature: string;
+  contribution: number;
+}
+
+export interface FoldRetrainMarker {
+  time: number;
+  date_str: string;
+  fold_id: number;
+}
+
+export interface CanaryProbeResult {
+  probe_name: string;
+  cutoff_date: string;
+  cutoff_sec: number;
+  bars_compared: number;
+  max_abs_diff: number | null;
+  passed: boolean;
+}
+
+export interface CanaryAuditReport {
+  status: string;
+  runner_id: string | null;
+  tolerance: number;
+  max_abs_diff: number | null;
+  passed: boolean;
+  elapsed_ms: number;
+  probes: CanaryProbeResult[];
+  detail: string;
+}
+
+export interface HypothesisRecord {
+  hypothesis_id: string;
+  title: string;
+  thesis: string;
+  vault_id: string;
+  symbol: string;
+  timeframe: string;
+  target_metric: string;
+  trial_budget: number;
+  trials_used: number;
+  status: "OPEN" | "EXHAUSTED" | "FALSIFIED" | "ARCHIVED";
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DrawdownEvent {
+  event_id: string;
+  peak_time: number;
+  peak_date: string;
+  trough_time: number;
+  trough_date: string;
+  recovery_date: string | null;
+  drawdown_pct: number;
+  duration_bars: number;
+  worst_bar_time: number;
+  worst_bar_date: string;
+  worst_bar_return_pct: number;
+  worst_bar_price: number | null;
+  worst_bar_prob?: number | null;
+  worst_bar_confidence?: number | null;
+  worst_bar_drivers?: FeatureDriver[];
+}
+
+export interface DslIndicatorDef {
+  alias: string;
+  indicator_id: string;
+  params: Record<string, unknown>;
+  series_index: number;
+}
+
+export type DslOperand =
+  | { kind: "price"; field: "open" | "high" | "low" | "close" | "volume" }
+  | { kind: "indicator"; alias: string }
+  | { kind: "constant"; value: number };
+
+export type DslComparator =
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte"
+  | "crosses_above"
+  | "crosses_below";
+
+export interface DslCondition {
+  left: DslOperand;
+  op: DslComparator;
+  right: DslOperand;
+}
+
+export interface DslStrategySpec {
+  id: string;
+  name: string;
+  description: string;
+  allow_short: boolean;
+  position_size: number;
+  atr_period: number;
+  atr_stop_mult: number;
+  atr_tp_mult: number;
+  max_holding_bars: number;
+  slippage_bps: number;
+  commission_bps: number;
+  indicators: DslIndicatorDef[];
+  entry_long: DslCondition[];
+  exit_long: DslCondition[];
+  entry_short: DslCondition[];
+  exit_short: DslCondition[];
+}
+
+export interface CustomStrategyRecord {
+  id: string;
+  name: string;
+  description: string;
+  spec: DslStrategySpec;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NewsHeadline {
+  title: string;
+  source: string;
+  published: string;
+  link: string;
+}
+
+export interface MacroEventMatch {
+  date: string;
+  title: string;
+  category: string;
+  summary: string;
+}
+
+export interface DropContextBar {
+  date: string;
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  return_pct: number;
+}
+
+export interface DropInvestigationReport {
+  vault_id: string;
+  symbol: string;
+  timeframe: string;
+  is_cutoff: string;
+  target_date: string;
+  target_time: number;
+  target_price: number;
+  bar_return_pct: number;
+  rsi_14: number | null;
+  natr_14: number | null;
+  vol_rel: number | null;
+  surrounding_bars: DropContextBar[];
+  macro_events: MacroEventMatch[];
+  news_headlines: NewsHeadline[];
+  news_status: string;
+  suggested_note: string;
+  pinned_drawing_id: string | null;
+}
+
+export interface McpInfo {
+  name: string;
+  protocol_version: string;
+  http_endpoint: string;
+  stdio_command: string;
+  stdio_args: string[];
+  tool_count: number;
+  tools: string[];
+}
+
 export interface FalsificationResultView {
   id: string;
   title: string;
-  source: "native_strategy" | "legacy_artifact";
+  source: "native_strategy" | "legacy_artifact" | "dsl_strategy" | "external_model";
   vault_id: string;
   symbol: string;
   is_cutoff: string;
@@ -255,6 +429,11 @@ export interface FalsificationResultView {
   equity_curve: TimeValuePoint[];
   drawdown_curve: TimeValuePoint[];
   trade_markers: TradeMarker[];
+  drawdown_events: DrawdownEvent[];
+  hypothesis_id?: string | null;
+  canary_audit?: CanaryAuditReport | null;
+  ml_fold_boundaries?: FoldRetrainMarker[];
+  ml_confidence_curve?: TimeValuePoint[];
 }
 
 export interface StrategyRunSummary {
